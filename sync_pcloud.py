@@ -28,10 +28,16 @@ nunca lo modifica; tras el primer login correcto puedes borrarlo.
 
 BLOQUEO: solo puede haber una ejecución a la vez (ver clase Bloqueo).
 
+ESTADÍSTICAS (sync_pcloud_estadisticas.py, junto a este fichero): cada
+ejecución guarda velocidades, volúmenes subidos/borrados y el espacio de la
+cuenta en estadisticas.db, hace un test de bajada del fichero más grande que
+haya subido y regenera estadisticas.html (gráficas, filtros, exportar a Excel).
+
 USO:
-  python sync_pcloud.py [--config config.ini] [--simular] [--auto]
+  python sync_pcloud.py [--config config.ini] [--simular] [--auto] [--informe]
     --simular  Solo muestra lo que haría, sin tocar nada en la nube.
     --auto     Modo desatendido (Programador de tareas): nunca pregunta nada.
+    --informe  Solo regenera estadisticas.html y lo abre (no sincroniza).
 
 CÓDIGOS DE SALIDA:
   0 = todo bien             1 = terminó con errores en algún fichero
@@ -57,6 +63,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
 try:
     import requests
@@ -64,7 +71,12 @@ except ImportError:
     print("Falta la librería 'requests'. Instálala con:  python -m pip install requests")
     sys.exit(2)
 
-VERSION = "2.1"
+try:
+    import sync_pcloud_estadisticas as ESTAD      # opcional: si falta, sincroniza igual
+except ImportError:
+    ESTAD = None
+
+VERSION = "2.2"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -969,7 +981,7 @@ def fase(n, lado, texto):
 SANGRIA = ""   # todo pegado a la izquierda (cada tanda ya lleva su cabecera de fecha)
 
 
-def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simular):
+def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simular, ej=None):
     """Devuelve (codigo, acciones_realizadas_o_previstas)."""
     t0 = time.time()
 
@@ -1224,9 +1236,14 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
             if r["dir"]:
                 api.call("deletefolderrecursive", folderid=r["id"])
                 log.info("%sborrada carpeta  %s/", SANGRIA, b)
+                if ej:
+                    hijos = [v for k, v in rem.items() if not v["dir"] and k.startswith(b + "/")]
+                    ej.borrado(b + "/", sum(v["size"] for v in hijos), len(hijos))
             else:
                 api.call("deletefile", fileid=r["id"])
                 log.info("%sborrado          %s", SANGRIA, b)
+                if ej:
+                    ej.borrado(b, r["size"], 1)
         except Exception as e:  # noqa
             errores += 1
             log.error("%sERROR borrando %s: %s", SANGRIA, b, e)
@@ -1252,7 +1269,8 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         log.info("%sLOCAL → NUBE > subiendo %d fichero(s), %s, %s", SANGRIA, N, legible(total_subir),
                  "de uno en uno" if opc["paralelas"] == 1 else f"de {opc['paralelas']} en {opc['paralelas']}")
     panel = {"activos": {}, "hechos_bytes": 0, "hechos": 0, "t_ini": time.time(),
-             "t_aviso": time.time(), "lock": threading.Lock()}
+             "t_aviso": time.time(), "lock": threading.Lock(),
+             "bytes_red": 0}      # bytes realmente enviados (con reintentos), para las estadísticas
 
     def pintar_panel(forzar=False):
         """Panel de progreso: una línea por fichero y una de TOTAL, todas con
@@ -1298,21 +1316,35 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         padre = rel.rsplit("/", 1)[0] if "/" in rel else ""
         nombre_f = rel.rsplit("/", 1)[-1]
         etiqueta = f"[{n}/{N}]"
+
+        def registrar(resultado, intento, segundos=0.0, pico=0.0, fileid=None):
+            if ej:
+                ej.subida(rel, l["size"], segundos, pico, intento, resultado, fileid)
+
         if padre not in ids:
             log.error("%s ERROR: no existe la carpeta remota para %s", etiqueta, rel)
+            registrar("ERROR", 1)
             return False
         max_int = opc["intentos_verificacion"]
+        intento = 1
         try:
             for intento in range(1, max_int + 1):
                 log.info("%s empieza  %s  (%s)%s", etiqueta, rel, legible(l["size"]),
                          f"  intento {intento}/{max_int}" if intento > 1 else "")
                 t = time.time()
                 with panel["lock"]:
-                    panel["activos"][n] = {"rel": rel, "enviado": 0, "total": l["size"], "t": t}
+                    panel["activos"][n] = {"rel": rel, "enviado": 0, "total": l["size"], "t": t,
+                                           "ck_t": t, "ck_b": 0, "pico": 0.0}
 
                 def progreso(enviado, total):
                     with panel["lock"]:
-                        panel["activos"][n]["enviado"] = enviado
+                        a = panel["activos"][n]
+                        panel["bytes_red"] += enviado - a["enviado"] if enviado >= a["enviado"] else enviado
+                        a["enviado"] = enviado
+                        ahora = time.time()
+                        if ahora - a["ck_t"] >= 60:          # pico del fichero: su mejor minuto
+                            a["pico"] = max(a["pico"], (enviado - a["ck_b"]) / (ahora - a["ck_t"]))
+                            a["ck_t"], a["ck_b"] = ahora, enviado
                         pintar_panel()
 
                 try:
@@ -1323,9 +1355,11 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                     # (p. ej. la copia del NAS aún se está escribiendo).
                     log.warning("%s %s está EN USO por otro programa: no se sube ahora, se "
                                 "intentará en la próxima ejecución", etiqueta, rel)
+                    registrar("EN_USO", intento)
                     return "en_uso"
                 except Exception as e:  # noqa
                     log.error("%s ERROR subiendo %s: %s", etiqueta, rel, e)
+                    registrar("ERROR", intento, time.time() - t)
                     return False
 
                 fallo = None
@@ -1339,6 +1373,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                                             timeout=timeout_checksum(enviados))["sha1"].lower()
                     except Exception as e:  # noqa
                         log.error("%s ERROR verificando %s: %s", etiqueta, rel, e)
+                        registrar("ERROR", intento, time.time() - t)
                         return False
                     if sha_nube != sha_env:
                         fallo = "el SHA-1 en la nube no coincide con lo enviado"
@@ -1365,24 +1400,35 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                     c_rem[str(meta["fileid"])] = [str(meta.get("hash", "")), sha_env]
                 dt = max(time.time() - t, 0.001)
                 with panel["lock"]:
-                    panel["activos"].pop(n, None)
+                    a = panel["activos"].pop(n, None) or {}
                     panel["hechos_bytes"] += l["size"]
                     panel["hechos"] += 1
+                registrar("OK", intento, dt, a.get("pico") or l["size"] / dt, meta.get("fileid"))
                 log.info("%s OK  %s  (%s en %s, %s/s)%s", etiqueta, rel,
                          legible(l["size"]), duracion(dt), legible(l["size"] / dt),
                          "  · verificado: SHA-1 igual en local y en nube" if opc["verificar"] else "")
                 return True
             log.error("%s ERROR: %s no se pudo subir correctamente tras %d intentos",
                       etiqueta, rel, max_int)
+            registrar("ERROR", max_int)
             return False
         finally:
             with panel["lock"]:
                 panel["activos"].pop(n, None)
 
-    with ThreadPoolExecutor(max_workers=opc["paralelas"]) as pool:
-        resultados = list(pool.map(lambda a: subir_uno(*a),
-                                   [(n, rel, m) for n, (rel, m) in enumerate(subir, 1)]))
+    muestreo = None
+    if ej and N:
+        muestreo = ESTAD.Muestreador(ej, lambda: (panel["bytes_red"], len(panel["activos"]))).iniciar()
+    try:
+        with ThreadPoolExecutor(max_workers=opc["paralelas"]) as pool:
+            resultados = list(pool.map(lambda a: subir_uno(*a),
+                                       [(n, rel, m) for n, (rel, m) in enumerate(subir, 1)]))
+    finally:
+        if muestreo:
+            ej.fase_subida(*muestreo.parar())
     errores += sum(1 for r in resultados if r is False)
+    if ej:
+        ej.errores += errores
     en_uso = [rel for (rel, _), r in zip(subir, resultados) if r == "en_uso"]
     pendientes += en_uso
 
@@ -1393,6 +1439,112 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
     # Los ficheros en uso no cuentan como "cambios pendientes de esta pasada":
     # repetir la pasada no los va a liberar.
     return (1 if errores else 0), acciones - len(en_uso), pendientes
+
+
+# =========================================================================== #
+#  Estadísticas (estadisticas.db + estadisticas.html, junto a config.ini)
+# =========================================================================== #
+def rutas_estadisticas(ruta_config):
+    carpeta = os.path.dirname(os.path.abspath(ruta_config))
+    return os.path.join(carpeta, "estadisticas.db"), os.path.join(carpeta, "estadisticas.html")
+
+
+def abrir_estadisticas(ruta_config):
+    """Abre la base de datos. Si algo falla, avisa y devuelve None: la copia sigue igual."""
+    if ESTAD is None:
+        log.warning("No se encuentra sync_pcloud_estadisticas.py junto al programa: "
+                    "se sincroniza igual, pero sin estadísticas.")
+        return None
+    try:
+        return ESTAD.Estadisticas(rutas_estadisticas(ruta_config)[0])
+    except Exception as e:  # noqa
+        log.warning("No se pueden abrir las estadísticas (%s). Se sincroniza igual, sin ellas.", e)
+        return None
+
+
+def test_bajada(api, est, ejecuciones, segundos):
+    """Baja durante `segundos` el fichero más grande subido en esta ejecución,
+    leyendo y descartando (no escribe nada en disco). Mide la velocidad de
+    bajada y comprueba que pCloud sirve ese fichero. Si falla, solo avisa."""
+    candidatos = [(b, fid, nombre, ej) for ej in ejecuciones for (b, fid, nombre) in ej.subidos_ok if b > 0]
+    if not candidatos:
+        return
+    tam, fid, nombre, ej = max(candidatos, key=lambda x: x[0])
+    log.info("")
+    log.info("[BAJADA] Test de bajada (%s) del fichero recién subido: %s (%s)", duracion(segundos), nombre, legible(tam))
+    bajado, t_ini = 0, None
+    try:
+        r = api.call("getfilelink", fileid=fid)
+        url = f"{urlparse(api.base).scheme or 'https'}://{r['hosts'][0]}{r['path']}"
+        with api.s.get(url, stream=True, timeout=(30, 60)) as resp:
+            resp.raise_for_status()
+            t_ini = t_aviso = time.time()
+            for trozo in resp.iter_content(1 << 20):
+                bajado += len(trozo)
+                ahora = time.time()
+                if ahora - t_aviso >= AVISO_PROGRESO_SEG:
+                    t_aviso = ahora
+                    t = ahora - t_ini
+                    log.info("BAJADA %s %6.2f%% del test   %s bajados en %s   %s/s (%s Mbps)",
+                             barra(t / segundos, 12), min(100, 100 * t / segundos), preciso(bajado), duracion(t),
+                             legible(bajado / t), f"{bajado * 8 / t / 1e6:.0f}", extra=progreso_extra())
+                if ahora - t_ini >= segundos:
+                    break
+        seg = max(time.time() - t_ini, 0.001)
+        completo = bajado >= tam
+        log.info("[BAJADA] OK: %s en %s → %s/s (%s Mbps)%s. pCloud sirve el fichero recién subido.",
+                 legible(bajado), duracion(seg), legible(bajado / seg), f"{bajado * 8 / seg / 1e6:.0f}",
+                 " (fichero completo)" if completo else "")
+        est.bajada(ej.id, ej.carpeta, nombre, bajado, seg, "OK", "fichero completo" if completo else "")
+    except Exception as e:  # noqa
+        log.warning("[BAJADA] El test de bajada falló: %s (solo es un aviso; la copia está verificada por SHA-1)", e)
+        est.bajada(ej.id, ej.carpeta, nombre, bajado, (time.time() - t_ini) if t_ini else 0, "FALLO", str(e))
+
+
+def cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config):
+    """Al final de la ejecución: espacio de la cuenta, test de bajada y estadisticas.html."""
+    try:
+        info = api.call("userinfo")
+        if "usedquota" in info and "quota" in info:
+            est.cuenta(info["usedquota"], info["quota"])
+            log.info("")
+            log.info("[CUENTA] Espacio usado en pCloud: %s de %s (%.1f %%)", legible(info["usedquota"]),
+                     legible(info["quota"]), 100 * info["usedquota"] / max(1, info["quota"]))
+    except Exception as e:  # noqa
+        log.warning("[CUENTA] No se pudo leer el espacio de la cuenta: %s", e)
+    if opc["test_bajada"] > 0:
+        test_bajada(api, est, ejecuciones, opc["test_bajada"])
+    ruta_html = rutas_estadisticas(ruta_config)[1]
+    if est.generar_html(ruta_html, VERSION):
+        log.info("[ESTADÍSTICAS] Actualizado %s", ruta_html)
+    est.cerrar()
+
+
+def generar_informe(ruta_config, abrir=True):
+    """--informe: regenera estadisticas.html con lo guardado (no conecta ni sincroniza)."""
+    if ESTAD is None:
+        log.error("No se encuentra sync_pcloud_estadisticas.py junto al programa.")
+        return 2
+    ruta_db, ruta_html = rutas_estadisticas(ruta_config)
+    if not os.path.exists(ruta_db):
+        log.info("Todavía no hay estadísticas: se crean en la primera sincronización. "
+                 "Genero el informe vacío.")
+    try:
+        est = ESTAD.Estadisticas(ruta_db, mantenimiento=False)
+    except Exception as e:  # noqa
+        log.error("No se puede abrir %s: %s", ruta_db, e)
+        return 2
+    ok = est.generar_html(ruta_html, VERSION)
+    est.cerrar()
+    if not ok:
+        return 2
+    log.info("Informe actualizado: %s", ruta_html)
+    if abrir and hasattr(os, "startfile"):
+        try:
+            os.startfile(ruta_html)        # se abre en el navegador predeterminado
+        except OSError:
+            pass
+    return 0
 
 
 # =========================================================================== #
@@ -1409,6 +1561,8 @@ def main():
     ap.add_argument("--auto", action="store_true", help="modo desatendido: nunca pregunta nada")
     ap.add_argument("--comparar", choices=("tamano", "sha1"),
                     help="ignora 'comparar' del config.ini en esta ejecución")
+    ap.add_argument("--informe", action="store_true",
+                    help="solo regenera estadisticas.html con los datos guardados y lo abre")
     args = ap.parse_args()
     ruta_config = os.path.abspath(args.config)
 
@@ -1441,6 +1595,8 @@ def main():
             "intentos_verificacion": max(1, int(o.get("intentos_por_fichero", "3"))),
             "recientes_min": max(0.0, float(o.get("ignorar_recientes_min", "60"))),
             "pasadas": max(1, int(o.get("pasadas_maximas", "3"))),
+            "estadisticas": si(o.get("estadisticas", "si")),
+            "test_bajada": max(0, int(o.get("test_bajada_segundos", "120"))),
         }
     except ValueError as e:
         print(f"config.ini: valor numérico no válido ({e})")
@@ -1457,6 +1613,10 @@ def main():
     h1 = logging.StreamHandler(sys.stdout)
     h1.setFormatter(_FormatoConsola())
     log.addHandler(h1)
+
+    if args.informe:
+        return generar_informe(ruta_config, abrir=not args.auto)
+
     fichero_log = o.get("log", "sync_pcloud.log").strip()
     if fichero_log and not os.path.isabs(fichero_log):
         fichero_log = os.path.join(base, fichero_log)
@@ -1548,6 +1708,11 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
         log.error("Inicio de sesión cancelado.")
         return 5
 
+    est = None
+    if opc["estadisticas"] and not simular:
+        est = abrir_estadisticas(ruta_config)
+    ejecuciones = []
+
     peor = 0
     max_pasadas = 1 if simular else opc["pasadas"]
     resumen = []
@@ -1555,6 +1720,9 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
         for nombre, sec in trabajos:
             local, remota = sec.get("local", "").strip(), sec.get("remota", "").strip()
             rc, acciones, pend, t_job = 0, 0, [], time.time()
+            ej = est.ejecucion(nombre, remota, opc["paralelas"]) if est else None
+            if ej:
+                ejecuciones.append(ej)
             for pasada in range(1, max_pasadas + 1):
                 log.info("")
                 log.info("=" * 74)
@@ -1565,7 +1733,7 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                 log.info("=" * 74)
                 try:
                     rc, acciones, pend = sincronizar(api, nombre, local, remota, opc, excluido,
-                                                     cache, simular)
+                                                     cache, simular, ej)
                 except Exception as e:  # noqa
                     log.exception("[%s] Error inesperado: %s", nombre, e)
                     rc, acciones, pend = 2, -1, []
@@ -1597,6 +1765,9 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
             else:
                 estado = "OK: nube = local"
             resumen.append((nombre, remota, estado, time.time() - t_job))
+            if ej:
+                ej.fin({2: "ERROR", 3: "ABORTADO", 1: "ERRORES"}.get(
+                    rc, "OK_PENDIENTES" if (pend or acciones) else "OK"), pendientes=len(pend))
     finally:
         guardar_cache()
 
@@ -1609,6 +1780,9 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
         log.info("=" * 74)
         for nombre, remota, estado, dur in resumen:
             log.info("%-*s  →  pCloud:%-*s   %-8s  %s", ancho, nombre, anchor, remota, duracion(dur), estado)
+
+    if est:
+        cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config)
 
     log.info("")
     log.info({0: "FIN: todo correcto.", 1: "FIN con errores (revisa el log).",

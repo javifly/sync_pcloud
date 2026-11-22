@@ -26,6 +26,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 - Seguridades: aborta si la carpeta local no existe (disco desconectado), límite `max_borrados`, no permite carpetas de la nube solapadas, nunca la raíz `/`.
 - Progreso legible para subidas de días: barras, % con 2 decimales, velocidad, tiempo restante y **hora estimada de fin**.
 - Log con **rotación** automática (`log_max_mb`, `log_copias`).
+- **Estadísticas** en `estadisticas.db` y un informe `estadisticas.html` con gráficas, filtros y exportación a Excel: lo subido y borrado por día, mes y año, velocidades de subida y bajada, espacio de la cuenta.
 
 ## Requisitos
 
@@ -40,10 +41,11 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 |---|---|
 | `sync_pcloud.bat` | El que se ejecuta (doble clic o Programador de tareas). Busca Python y lo lanza. |
 | `sync_pcloud.py` | El programa. |
+| `sync_pcloud_estadisticas.py` | Las estadísticas y el informe HTML. Opcional: si falta, se sincroniza igual (avisa). |
 | `config.ini` | La configuración, con valores de ejemplo y todas las opciones explicadas. |
 | `key.ini` | *(Opcional, no viene en el repo)* lo crea el usuario si quiere: email y contraseña. |
 
-El programa crea solo, junto a ellos: `sync_pcloud.log` (y `.log.1`, `.log.2`...), `cache_sha1.json` y `config.lock`.
+El programa crea solo, junto a ellos: `sync_pcloud.log` (y `.log.1`, `.log.2`...), `cache_sha1.json`, `config.lock`, `estadisticas.db` y `estadisticas.html`. Ninguno va al repositorio (`.gitignore`).
 
 ---
 
@@ -118,10 +120,11 @@ Al final repite la comparación y, si todo coincide, escribe `VERIFICADO: nube y
 | `sync_pcloud.bat --simular` | Solo muestra lo que haría, sin tocar la nube. |
 | `sync_pcloud.bat --auto` | Sin preguntas ni pausa (para automatizar). |
 | `sync_pcloud.bat --comparar tamano` / `sha1` | Ignora `comparar` del `config.ini` solo en esa ejecución. |
+| `sync_pcloud.bat --informe` | Solo regenera `estadisticas.html` y lo abre. No inicia sesión ni sincroniza; funciona aunque haya otra ejecución en marcha. |
 
 Se pueden combinar: `sync_pcloud.bat --auto --comparar sha1`.
 
-Al terminar sin `--auto`, la ventana **nunca se queda abierta**: hace una cuenta atrás y se cierra sola, haya ido bien o con errores (60 s, `ESPERA`), o a los 10 s si ya había otra ejecución en marcha (`ESPERA_OCUPADO`). Pulsar una tecla la cierra antes. Los errores quedan siempre en `sync_pcloud.log`. Los segundos se cambian al principio de `sync_pcloud.bat`.
+Al terminar sin `--auto`, la ventana **nunca se queda abierta**: hace una cuenta atrás y se cierra sola, haya ido bien o con errores (60 s, `ESPERA`), o a los 10 s si ya había otra ejecución en marcha o tras `--informe` (`ESPERA_OCUPADO`). Pulsar una tecla la cierra antes. Los errores quedan siempre en `sync_pcloud.log`. Los segundos se cambian al principio de `sync_pcloud.bat`.
 
 ### Ficheros en uso o recién modificados
 
@@ -165,6 +168,46 @@ En `sync_pcloud.log` cada línea lleva su fecha. Las líneas de progreso se guar
 
 ---
 
+## Estadísticas
+
+Con `estadisticas = si` (por defecto), cada ejecución guarda en `estadisticas.db` (SQLite, junto a `config.ini`) qué ha hecho y regenera `estadisticas.html`. Ábrelo con doble clic: funciona sin Internet y no envía nada a ningún sitio.
+
+**Qué se guarda**
+
+| Dato | Cuánto tiempo |
+|---|---|
+| Cada fichero subido o borrado (tamaño, tiempo, velocidad media y pico, intentos, resultado) | 365 días |
+| Cada ejecución por carpeta (subido, borrado, enviado, velocidades, pendientes, errores, resultado) | 365 días |
+| Velocidad de subida minuto a minuto | 365 días |
+| Tests de bajada | 365 días |
+| Totales por día y carpeta (bytes y ficheros subidos y borrados) | Siempre |
+| Espacio usado y total de la cuenta, uno por día | Siempre |
+
+Las ejecuciones que no hacen nada (nube = local) no se guardan, para no llenarlo de filas vacías. Si una ejecución se corta, en la siguiente aparece como `CORTADA` con lo que llegó a subir. Las ejecuciones con `--simular` no se guardan.
+
+**Test de bajada.** Al terminar, si se ha subido algo, descarga durante `test_bajada_segundos` (120 por defecto) el fichero más grande de esa ejecución: lo lee y lo descarta, no ocupa disco. Mide la velocidad de bajada y comprueba que pCloud sirve el fichero recién subido. Si falla, solo avisa (no cambia el código de salida). `0` lo desactiva.
+
+```
+[CUENTA] Espacio usado en pCloud: 1.4 TB de 2.0 TB (69.0 %)
+[BAJADA] Test de bajada (2 min) del fichero recién subido: Copia 2026-11-21 (Completo).7z (38.2 GB)
+[BAJADA] OK: 11.2 GB en 2 min → 96.0 MB/s (805 Mbps). pCloud sirve el fichero recién subido.
+[ESTADÍSTICAS] Actualizado C:\sync_pcloud\estadisticas.html
+```
+
+**El informe (`estadisticas.html`)**
+
+- **Avisos** arriba: carpetas sin una copia correcta en más de 24 h, última ejecución con errores o abortada, último test de bajada fallido, cuenta al 90 % o más.
+- **Tarjetas**: espacio de la cuenta con previsión de cuándo se llena, última copia correcta de cada carpeta, subido y borrado hoy / este mes / este año, velocidad media y pico de los últimos 30 días, último test de bajada.
+- **Gráficas**: volumen diario (30 días), mensual (con el acumulado) y anual; espacio de la cuenta; velocidad por ejecución (subida media, pico y bajada); minuto a minuto de una ejecución; velocidad media por hora del día y por día de la semana.
+- **Filtros**: carpeta, periodo (7, 30, 90, 365 días, todo o entre dos fechas), MB/s o Mbps y qué series de velocidad mostrar. Se recuerdan al volver a abrir.
+- **Tablas** de ficheros subidos, borrados, ejecuciones y tests de bajada, con búsqueda y orden por columnas.
+- **Exportar a Excel**: descarga un `.xlsx` con **lo que estás viendo** (con los filtros aplicados), una hoja por tabla.
+- Tema claro u oscuro según el de Windows. Las unidades se ajustan solas (MB, GB, TB, PB).
+
+Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin esperar a la próxima sincronización.
+
+---
+
 ## Seguridades
 
 - **Una ejecución a la vez**: mientras corre, renueva cada 5 min un bloqueo de 10 min en `config.lock`. Tras un corte de luz o un cierre brusco no arranca otra hasta que vencen esos 10 minutos; nunca queda bloqueado para siempre.
@@ -197,7 +240,8 @@ En `sync_pcloud.log` cada línea lleva su fecha. Las líneas de progreso se guar
 - **Una subida cortada empieza desde cero** en la siguiente ejecución: la API pública de pCloud no documenta subidas reanudables. No se corrompe nada; el fichero incompleto se detecta por tamaño o SHA-1 y se repite.
 - **El login con contraseña no admite 2FA** (pCloud responde siempre *Please provide 'code'*). Con 2FA usa OAuth o el token del navegador.
 - Solo **Windows**. En otros sistemas el programa funciona, pero guarda la sesión **sin cifrar**.
-- Sincronización **en un solo sentido** (local → nube). No descarga nada.
+- Sincronización **en un solo sentido** (local → nube). Para comparar no descarga nada; lo único que baja es el test de bajada (se descarta al leerlo, y se desactiva con `test_bajada_segundos = 0`).
+- El **espacio de la cuenta** es el total que informa pCloud (todo lo de la cuenta), no solo lo que sincroniza este programa.
 
 ## Licencia
 

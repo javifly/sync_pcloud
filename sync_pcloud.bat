@@ -8,13 +8,15 @@ rem                                 (la 1a vez te pide iniciar sesion)
 rem    sync_pcloud.bat --simular    solo muestra lo que haria
 rem    sync_pcloud.bat --auto       desatendido, sin preguntas ni pausa
 rem                                 (para el Programador de tareas)
+rem    sync_pcloud.bat --informe    solo regenera estadisticas.html y lo
+rem                                 abre (no sincroniza ni inicia sesion)
 rem
 rem  Codigos de salida: 0 ok | 1 errores en ficheros | 2 config/red
 rem    3 abortado por seguridad | 4 ya habia otra ejecucion en marcha
 rem    5 hay que iniciar sesion (ejecutalo a mano sin --auto)
 rem
 rem  Al terminar (sin --auto) la ventana NUNCA se queda abierta:
-rem    codigo 4      -> cuenta atras de ESPERA_OCUPADO segundos y se cierra
+rem    codigo 4, o --informe correcto -> cuenta atras de ESPERA_OCUPADO s
 rem    cualquier otro (bien o con errores) -> cuenta atras de ESPERA segundos
 rem  Pulsar una tecla durante la cuenta atras cierra antes. Los errores
 rem  quedan siempre en sync_pcloud.log.
@@ -28,7 +30,9 @@ set "ESPERA=60"
 set "ESPERA_OCUPADO=10"
 
 set "PAUSA=1"
+set "INFORME=0"
 for %%A in (%*) do if /i "%%~A"=="--auto" set "PAUSA=0"
+for %%A in (%*) do if /i "%%~A"=="--informe" set "INFORME=1"
 
 rem --- Buscar un Python 3 que FUNCIONE de verdad ------------------------
 call :buscar_python
@@ -81,7 +85,11 @@ set "RC=%ERRORLEVEL%"
 :fin
 if not "%PAUSA%"=="1" goto :salir
 rem Codigo 4 = ya habia otra ejecucion en marcha: no hay nada que leer.
-if "%RC%"=="4" (
+rem --informe correcto: el informe ya esta abierto en el navegador.
+set "CORTA="
+if "%RC%"=="4" set "CORTA=1"
+if "%INFORME%%RC%"=="10" set "CORTA=1"
+if defined CORTA (
     echo.
     echo Esta ventana se cerrara sola en %ESPERA_OCUPADO% segundos.
     timeout /t %ESPERA_OCUPADO%
