@@ -76,7 +76,7 @@ try:
 except ImportError:
     ESTAD = None
 
-VERSION = "2.2"
+VERSION = "2.7"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -475,6 +475,22 @@ def _hosts(c):
     return [HOSTS[region]] if region in HOSTS else [HOSTS["eu"], HOSTS["us"]]
 
 
+MENSAJE_2FA = (
+    "Tu cuenta de pCloud tiene 2FA y pCloud no permite completarlo con email y contraseña "
+    "desde un programa. Inicia sesión de una de estas dos formas (ver config.ini, [cuenta]):\n"
+    "  A) OAuth: rellena oauth_client_id y oauth_client_secret y vuelve a ejecutar a mano.\n"
+    "  B) Token del navegador: copia el auth=... de my.pcloud.com (F12 > Network) en token_manual.\n"
+    "  O, si ya tenías el programa funcionando en otra carpeta de este PC con tu usuario de\n"
+    "  Windows, copia de su config.ini la línea 'sesion = dpapi:...' a este config.ini.\n"
+    "key.ini no sirve con 2FA: puedes borrarlo.")
+
+
+class Necesita2FA(Salida):
+    """La cuenta tiene 2FA: por email + contraseña no se puede entrar."""
+    def __init__(self):
+        super().__init__(5, MENSAJE_2FA)
+
+
 def _pide_2fa(r):
     """¿La respuesta del login indica que falta el código 2FA?
     Observado en eapi.pcloud.com: result 1022, "Please provide 'code'."."""
@@ -504,7 +520,20 @@ def _login_password(c, hosts, ruta_key, interactivo):
     """Email + contraseña (+ código 2FA si la cuenta lo tiene).
     Email y contraseña salen de key.ini si existe; si no, se preguntan."""
     k_email, k_pw = leer_key(ruta_key)
+    if interactivo and not k_pw:
+        if not os.path.exists(ruta_key):
+            log.info("No hay ningún key.ini (%s): por eso te pido el email y la contraseña.", ruta_key)
+            if os.path.exists(ruta_key + ".txt"):
+                log.warning("Hay un key.ini.txt: Windows oculta la extensión. Renómbralo a key.ini "
+                            "(quitando el .txt) para que se use.")
+            log.info("Para no escribirlos la próxima vez, crea key.ini junto a config.ini "
+                     "(1ª línea email, 2ª contraseña).")
+        else:
+            log.info("key.ini existe pero le falta %s (1ª línea email, 2ª contraseña): te lo pido.",
+                     "el email y la contraseña" if not k_email else "la contraseña")
     defecto = k_email or c.get("usuario", "").strip()
+    if defecto.lower().endswith("@ejemplo.com"):
+        defecto = ""          # el valor de ejemplo del config.ini no se propone
     if k_email:
         email = k_email
     elif interactivo:
@@ -541,6 +570,10 @@ def _login_password(c, hosts, ruta_key, interactivo):
         if _pide_2fa(r):
             # Contraseña correcta en este servidor; falta el código 2FA.
             log.info("%s pide el código 2FA. Respuesta: %s", h, _diag(r))
+            if not r.get("token"):
+                # pCloud no da el token temporal para tfa_login: por esta vía el 2FA
+                # no se puede completar (responde 1022 aunque se le mande el código).
+                raise Necesita2FA()
             if not interactivo:
                 raise Salida(5, "pCloud pide el código 2FA y en modo --auto no se puede "
                                 "preguntar. Ejecuta el .bat a mano.")
@@ -563,9 +596,7 @@ def _login_password(c, hosts, ruta_key, interactivo):
                 if r2.get("result") == 0 and r2.get("auth"):
                     return exito(h, r2)
                 log.warning("2FA no aceptado (intento %d/3). Respuesta: %s", intento + 1, _diag(r2))
-            raise Salida(5, "No se pudo completar el 2FA. Pásale a Claude las líneas "
-                            "'2FA no aceptado' del log, o usa el método OAuth "
-                            "(oauth_client_id / oauth_client_secret en config.ini).")
+            raise Salida(5, "No se pudo completar el 2FA.\n" + MENSAJE_2FA)
         errores.append(f"{h}: error {r.get('result')} - {r.get('error')}")
     if k_pw and any("2000" in e for e in errores):
         errores.append("(la contraseña viene de key.ini: revisa que sea correcta)")
@@ -597,6 +628,123 @@ def _login_oauth(c, hosts):
     raise Salida(5, "No se pudo obtener el token OAuth:\n  " + "\n  ".join(errores))
 
 
+def _validar_token(hosts, token):
+    """Prueba un token "auth" en cada servidor. Devuelve (host, info) o lanza Salida(5)."""
+    errores = []
+    for h in hosts:
+        try:
+            info = PCloud(h, auth=token).raw("userinfo")
+        except requests.RequestException as e:
+            errores.append(f"{h}: {e}")
+            continue
+        if info.get("result") == 0:
+            return h, info
+        errores.append(f"{h}: error {info.get('result')} - {info.get('error')}")
+    raise Salida(5, "El token no es válido:\n  " + "\n  ".join(errores))
+
+
+def _pedir(texto):
+    """input() que trata Ctrl+Z / fin de entrada como cadena vacía."""
+    try:
+        return input(texto).strip()
+    except EOFError:
+        return ""
+
+
+def _guia_app_oauth(c, ruta_config):
+    """Opción 2 sin app configurada: explica cómo pedirla y guarda Client ID y Secret.
+    Devuelve True si quedan guardados."""
+    print("""
+  Para entrar con 2FA, pCloud exige hacer el login en su web (OAuth). Para eso
+  hace falta una "app" de pCloud, que se pide UNA vez y sirve para siempre
+  (y para otras cuentas: cada una hace luego su propio login):
+
+    1. Abre https://docs.pcloud.com e inicia sesión con tu cuenta.
+    2. Ve a "My Apps" y crea una app nueva:
+         - tipo: Personal use     - carpetas: All folders     - Write access: Yes
+    3. pCloud tiene que aprobarla (puede tardar unos días; te llega un email).
+    4. Ya aprobada, en "My Apps" verás su Client ID y su Client Secret.
+       Cópialos aquí: se guardan en config.ini y no se vuelven a pedir.
+""")
+    if _pedir("  ¿Abro ahora docs.pcloud.com en el navegador? (S/n): ").lower() not in ("n", "no"):
+        try:
+            webbrowser.open("https://docs.pcloud.com/my_apps/")
+        except Exception:  # noqa
+            pass
+    cid = _pedir("\n  Client ID (Intro sin nada = volver al menú): ")
+    if not cid:
+        return False
+    secret = _pedir("  Client Secret: ")
+    if not secret:
+        return False
+    guardar_en_ini(ruta_config, "cuenta", "oauth_client_id", cid)
+    guardar_en_ini(ruta_config, "cuenta", "oauth_client_secret", secret)
+    c["oauth_client_id"], c["oauth_client_secret"] = cid, secret
+    log.info("Client ID y Client Secret guardados en config.ini ([cuenta]).")
+    return True
+
+
+def _menu_login(c, hosts, ruta_config, ruta_key):
+    """Menú para iniciar sesión a mano. Devuelve (tipo, host, token, email)."""
+    hay_oauth = bool(c.get("oauth_client_id", "").strip() and c.get("oauth_client_secret", "").strip())
+    hay_key = os.path.exists(ruta_key)
+    while True:
+        print(f"""
+  ════════════════  INICIAR SESIÓN EN PCLOUD  ════════════════
+  No hay una sesión guardada (o ha caducado). Solo hay que hacerlo
+  una vez: luego se guarda cifrada en config.ini y entra solo,
+  también desde el Programador de tareas.
+
+  ¿Tu cuenta tiene verificación en dos pasos (2FA, código en el móvil)?
+
+    1) NO tiene 2FA  -> email y contraseña{"   [key.ini encontrado]" if hay_key else ""}
+    2) SÍ tiene 2FA  -> login en el navegador (OAuth){"   [app ya configurada]" if hay_oauth else ""}
+    3) Tengo un token copiado del navegador (avanzado)
+    0) Salir
+
+  (Si ya usabas sync_pcloud en otra carpeta de este PC, también puedes
+   salir con 0 y copiar su línea "sesion = dpapi:..." a este config.ini.)
+""")
+        op = _pedir("  Elige 0, 1, 2 o 3: ")
+        try:
+            if op == "0":
+                raise Salida(5, "Inicio de sesión cancelado: no se ha sincronizado nada.")
+            if op == "1":
+                return _login_password(c, hosts, ruta_key, True)
+            if op == "2":
+                if not hay_oauth:
+                    if not _guia_app_oauth(c, ruta_config):
+                        continue
+                    hay_oauth = True
+                return _login_oauth(c, hosts)
+            if op == "3":
+                print("""
+  Cómo sacar el token:
+    1. Entra en https://my.pcloud.com con Chrome o Edge (con tu 2FA).
+    2. Pulsa F12 -> pestaña Network (Red) -> F5 -> escribe  eapi  en el filtro.
+    3. Pincha en una petición (userinfo, listfolder...): en su URL verás
+       auth=XXXX...  Copia solo lo que va detrás de "auth=" (hasta el siguiente &).
+    No pulses "Cerrar sesión" en la web: invalidaría el token.
+""")
+                token = _pedir("  Pega el token (Intro sin nada = volver al menú): ")
+                if token.lower().startswith("auth="):
+                    token = token[5:]
+                token = token.split("&", 1)[0].strip()
+                if not token:
+                    continue
+                h, info = _validar_token(hosts, token)
+                return "auth", h, token, info.get("email")
+            print("  Opción no válida.")
+        except Necesita2FA:
+            log.warning("Tu cuenta TIENE 2FA: con email y contraseña pCloud no deja entrar. "
+                        "Elige la opción 2 (login en el navegador).")
+        except Salida as e:
+            if e.codigo != 5 or op == "0":
+                raise
+            log.warning("%s", e)
+            log.warning("Vuelve a intentarlo o elige otra opción.")
+
+
 def conectar(cfg, ruta_config, interactivo):
     c = cfg["cuenta"]
     hosts = _hosts(c)
@@ -605,24 +753,17 @@ def conectar(cfg, ruta_config, interactivo):
     #    guarda cifrado en "sesion" y se borra de "token_manual".
     manual = c.get("token_manual", "").strip()
     if manual:
-        errores = []
-        for h in hosts:
-            api = PCloud(h, auth=manual)
-            try:
-                info = api.raw("userinfo")
-            except requests.RequestException as e:
-                errores.append(f"{h}: {e}")
-                continue
-            if info.get("result") == 0:
-                valor = cifrar_sesion({"tipo": "auth", "host": h, "token": manual})
-                guardar_en_ini(ruta_config, "cuenta", "sesion", valor)
-                guardar_en_ini(ruta_config, "cuenta", "token_manual", "")
-                log.info("token_manual válido en %s (%s). Guardado en 'sesion'%s y borrado de "
-                         "'token_manual'.", h, info.get("email", "?"),
-                         " cifrado con DPAPI" if valor.startswith("dpapi:") else "")
-                return api
-            errores.append(f"{h}: error {info.get('result')} - {info.get('error')}")
-        raise Salida(5, "El token_manual de config.ini no es válido:\n  " + "\n  ".join(errores))
+        try:
+            h, info = _validar_token(hosts, manual)
+        except Salida as e:
+            raise Salida(5, f"El token_manual de config.ini no es válido. {e}")
+        valor = cifrar_sesion({"tipo": "auth", "host": h, "token": manual})
+        guardar_en_ini(ruta_config, "cuenta", "sesion", valor)
+        guardar_en_ini(ruta_config, "cuenta", "token_manual", "")
+        log.info("token_manual válido en %s (%s). Guardado en 'sesion'%s y borrado de "
+                 "'token_manual'.", h, info.get("email", "?"),
+                 " cifrado con DPAPI" if valor.startswith("dpapi:") else "")
+        return PCloud(h, auth=manual)
 
     # 1) Sesión guardada
     valor = c.get("sesion", "").strip()
@@ -646,16 +787,14 @@ def conectar(cfg, ruta_config, interactivo):
 
     # 2) Hay que iniciar sesión
     ruta_key = os.path.join(os.path.dirname(ruta_config), "key.ini")
-    if c.get("oauth_client_id", "").strip():
-        if not interactivo:
-            raise Salida(5, "No hay una sesión válida de pCloud. Ejecuta sync_pcloud.bat a mano "
-                            "(sin --auto) para iniciar sesión; después ya funcionará en automático.")
-        tipo, host, token, email = _login_oauth(c, hosts)
+    if interactivo:
+        tipo, host, token, email = _menu_login(c, hosts, ruta_config, ruta_key)
+    elif os.path.exists(ruta_key) and not c.get("oauth_client_id", "").strip():
+        # Desatendido con key.ini (cuentas sin 2FA): puede entrar solo.
+        tipo, host, token, email = _login_password(c, hosts, ruta_key, False)
     else:
-        if not interactivo and not os.path.exists(ruta_key):
-            raise Salida(5, "No hay una sesión válida de pCloud. Ejecuta sync_pcloud.bat a mano "
-                            "(sin --auto) para iniciar sesión; después ya funcionará en automático.")
-        tipo, host, token, email = _login_password(c, hosts, ruta_key, interactivo)
+        raise Salida(5, "No hay una sesión válida de pCloud. Ejecuta sync_pcloud.bat a mano "
+                        "(sin --auto) para iniciar sesión; después ya funcionará en automático.")
 
     valor = cifrar_sesion({"tipo": tipo, "host": host, "token": token})
     guardar_en_ini(ruta_config, "cuenta", "sesion", valor)
@@ -1669,7 +1808,12 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
     trabajos = [(s.split(" ", 1)[1].strip() if " " in s else s, cfg[s])
                 for s in cfg.sections() if s.lower().startswith("sync")]
     if not trabajos:
-        log.error("config.ini: no hay ninguna sección [sync NOMBRE] con local= y remota=")
+        log.error("config.ini: no hay ninguna carpeta que sincronizar. Añade al final de config.ini "
+                  "una sección por cada carpeta (sin ; delante), por ejemplo:\n"
+                  "    [sync Documentos]\n"
+                  "    local = D:\\Documentos\n"
+                  "    remota = /Backup/Documentos\n"
+                  "No se ha tocado nada.")
         return 2
     if not validar_trabajos(trabajos):
         return 2

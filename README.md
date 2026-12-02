@@ -40,6 +40,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 | Fichero | Qué es |
 |---|---|
 | `sync_pcloud.bat` | El que se ejecuta (doble clic o Programador de tareas). Busca Python y lo lanza. |
+| `sync_pcloud_crear_tarea.bat` + `.py` | Asistente que crea, cambia o borra la tarea programada `script_sync_pcloud`. Independiente del programa. |
 | `sync_pcloud.py` | El programa. |
 | `sync_pcloud_estadisticas.py` | Las estadísticas y el informe HTML. Opcional: si falta, se sincroniza igual (avisa). |
 | `config.ini` | La configuración, con valores de ejemplo y todas las opciones explicadas. |
@@ -65,6 +66,7 @@ local = E:\Fotos
 remota = /Backup/Fotos
 ```
 
+- Los ejemplos del `config.ini` vienen **desactivados** (con `;` delante): pon las tuyas sin `;`. Si no hay ninguna activa, el programa lo dice y no hace nada.
 - `remota` se crea sola si no existe. Nunca `/` a secas.
 - Cada `NOMBRE` distinto y cada `remota` en su propia carpeta: **ni repetida ni una dentro de otra** (mal: `/Backup` y `/Backup/Fotos`, porque la de fuera borraría la de dentro). Si no se cumple, el programa lo dice y no hace nada.
 - Se procesan una detrás de otra, en el orden del fichero.
@@ -73,10 +75,12 @@ Repasa también `[opciones]`: cada una está explicada dentro del fichero.
 
 ### 2. Inicia sesión en pCloud (elige una forma)
 
+La primera vez que lo ejecutas a mano sale un **menú** que pregunta si tu cuenta tiene 2FA y te guía por la opción que toque (1 = sin 2FA, 2 = con 2FA por OAuth, 3 = token del navegador). Estos son los detalles de cada forma:
+
 **A) OAuth — recomendada, funciona con 2FA**
 1. Entra en [docs.pcloud.com](https://docs.pcloud.com), inicia sesión y ve a **My Apps**.
 2. Solicita una app: *Personal use*, *All folders*, *Write access = Yes*. pCloud tiene que aprobarla.
-3. En `config.ini`, `[cuenta]`, pon su `oauth_client_id` y `oauth_client_secret`, y deja `sesion =` vacío.
+3. En `config.ini`, `[cuenta]`, pon su `oauth_client_id` y `oauth_client_secret`, y deja `sesion =` vacío. (O elige la opción 2 del menú y pégalos cuando te los pida: los guarda él.)
 4. Al ejecutar a mano se abre el navegador: inicias sesión (con tu 2FA), autorizas y pegas en la consola el código que te muestra pCloud.
 
 El Client ID y el Client Secret identifican a la app, no a la cuenta: la misma app sirve para varias cuentas, cada una con su propio login.
@@ -120,6 +124,7 @@ Al final repite la comparación y, si todo coincide, escribe `VERIFICADO: nube y
 | `sync_pcloud.bat --simular` | Solo muestra lo que haría, sin tocar la nube. |
 | `sync_pcloud.bat --auto` | Sin preguntas ni pausa (para automatizar). |
 | `sync_pcloud.bat --comparar tamano` / `sha1` | Ignora `comparar` del `config.ini` solo en esa ejecución. |
+| `sync_pcloud_crear_tarea.bat` | Asistente de la tarea programada. |
 | `sync_pcloud.bat --informe` | Solo regenera `estadisticas.html` y lo abre. No inicia sesión ni sincroniza; funciona aunque haya otra ejecución en marcha. |
 
 Se pueden combinar: `sync_pcloud.bat --auto --comparar sha1`.
@@ -132,9 +137,17 @@ Si un fichero lo tiene abierto otro programa (por ejemplo, una copia del NAS que
 
 ### Programador de tareas de Windows (por ejemplo, cada hora)
 
-- Acción: *Iniciar un programa* → `sync_pcloud.bat`, argumentos `--auto`, *Iniciar en*: la carpeta del programa.
-- Ejecútala con **tu mismo usuario de Windows** (si no, no podrá descifrar la sesión).
-- Si una ejecución anterior sigue en marcha, la nueva sale sin hacer nada (código 4) y la ventana se cierra sola a los 10 segundos.
+Haz doble clic en **`sync_pcloud_crear_tarea.bat`** (antes, ejecuta `sync_pcloud.bat` a mano una vez para iniciar sesión). Te pregunta:
+
+1. **Cada cuánto**: 5, 15 o 30 minutos, cada hora, 6, 12 o 24 horas, u otro intervalo que escribas (`10m`, `2h`, `3d`...).
+2. **Cuándo es la primera ejecución**: Intro = dentro de 2 minutos, `03:30` = hoy (o mañana si ya pasó), `24/12 03:30` = ese día.
+3. **Cómo se ejecuta**:
+   - *Con tu sesión de Windows iniciada* (recomendada): se abre **minimizada** en la barra de tareas y no pide contraseña.
+   - *En segundo plano*, aunque no hayas iniciado sesión y sin ventana: pide tu contraseña de Windows (con cuenta Microsoft, la de la cuenta, no el PIN), que guarda Windows.
+
+Crea la tarea **`script_sync_pcloud`** con tu usuario (así puede descifrar la sesión y ver las carpetas de red), sin límite de duración (para subidas de días), y si el PC estaba apagado a la hora prevista, se ejecuta en cuanto pueda. Si ya existe, te deja cambiarla o borrarla. Una frecuencia alta no hace daño: si una sincronización sigue en marcha, la siguiente ve el bloqueo y sale sin hacer nada (código 4).
+
+Si prefieres crearla a mano: acción *Iniciar un programa* → `sync_pcloud.bat`, argumentos `--auto`, *Iniciar en*: la carpeta del programa, y con **tu mismo usuario de Windows**.
 
 ### Modo `sha1`
 
