@@ -76,7 +76,7 @@ try:
 except ImportError:
     ESTAD = None
 
-VERSION = "2.7"
+VERSION = "2.10"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -810,11 +810,16 @@ def conectar(cfg, ruta_config, interactivo):
 def ruta_larga_windows(p):
     """Prefijo \\\\?\\ para soportar rutas de más de 260 caracteres en Windows."""
     p = os.path.abspath(p)
-    if os.name != "nt" or p.startswith("\\\\?\\"):
+    if os.name != "nt":
         return p
-    if p.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + p[2:]
-    return "\\\\?\\" + p
+    if not p.startswith("\\\\?\\"):
+        p = ("\\\\?\\UNC\\" + p[2:]) if p.startswith("\\\\") else ("\\\\?\\" + p)
+    # La raíz de un recurso compartido (\\servidor\recurso) o de un disco tiene
+    # que acabar en "\": si no, Windows/Python pegan las subcarpetas sin
+    # separador ("...\VMware" + "vCenter" -> "...\VMwarevCenter").
+    if not os.path.splitdrive(p)[1]:
+        p += "\\"
+    return p
 
 
 def unir(a, b):
@@ -928,7 +933,10 @@ def escanear_local(raiz, excluido):
     items, ilegibles = {}, set()
 
     def on_error(e):
-        rel = os.path.relpath(e.filename, raiz).replace(os.sep, "/") if e.filename else "?"
+        try:
+            rel = os.path.relpath(e.filename, raiz).replace(os.sep, "/") if e.filename else "?"
+        except ValueError:
+            rel = str(e.filename)
         ilegibles.add("" if rel == "." else rel)
         log.error("  No se puede leer la carpeta local %s (%s)", e.filename, e.strerror)
 
