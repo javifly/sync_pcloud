@@ -16,6 +16,7 @@ Windows, que guarda el propio Windows; este script no la guarda en ningún sitio
 import configparser
 import datetime as dt
 import getpass
+import ntpath
 import os
 import subprocess
 import sys
@@ -83,13 +84,18 @@ def _leer_inicio(texto, ahora=None):
 
 def xml_tarea(bat, minutos, inicio, usuario, en_segundo_plano):
     """XML del Programador de tareas (formato independiente del idioma de Windows)."""
-    carpeta = os.path.dirname(bat)
+    carpeta = ntpath.dirname(bat)
     if en_segundo_plano:
         comando, argumentos, logon = bat, "--auto", "Password"
     else:
         # Minimizada en la barra de tareas: no salta encima de lo que estés haciendo.
+        # Ojo: "start" abre los .bat con "cmd /K" y la ventana se quedaría abierta
+        # al terminar; por eso se lanza "cmd /c" explícito, que se cierra solo.
+        # Sin rutas ni comillas anidadas: la tarea arranca en la carpeta del
+        # programa (WorkingDirectory) y la ventana nueva hereda esa carpeta.
         comando = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
-        argumentos, logon = f'/c start "sync_pcloud" /min "{bat}" --auto', "InteractiveToken"
+        argumentos = f'/c start "sync_pcloud" /min cmd.exe /c {ntpath.basename(bat)} --auto'
+        logon = "InteractiveToken"
     intervalo = f"P{minutos // 1440}D" if minutos % 1440 == 0 else f"PT{minutos}M"
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
