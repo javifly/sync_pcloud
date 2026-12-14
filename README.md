@@ -26,6 +26,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 - Seguridades: aborta si la carpeta local no existe (disco desconectado), límite `max_borrados`, no permite carpetas de la nube solapadas, nunca la raíz `/`.
 - Progreso legible para subidas de días: barras, % con 2 decimales, velocidad, tiempo restante y **hora estimada de fin**.
 - Log con **rotación** automática (`log_max_mb`, `log_copias`).
+- **Encriptado opcional por carpeta**, compatible con [rclone crypt](https://rclone.org/crypt/): en pCloud queda `documento.pdf.cry` (o con los nombres también encriptados), y quien lo encuentre no puede abrirlo. Herramienta propia para descifrar ficheros o carpetas enteras.
 - **Estadísticas** en `estadisticas.db` y un informe `estadisticas.html` con gráficas, filtros y exportación a Excel: lo subido y borrado por día, mes y año, velocidades de subida y bajada, espacio de la cuenta.
 
 ## Requisitos
@@ -33,6 +34,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 - **Windows** (el cifrado de la sesión usa DPAPI y el bloqueo usa `msvcrt`).
 - **Python 3.8 o superior**. Si no lo tienes, `sync_pcloud.bat` te ofrece instalarlo con `winget`; o descárgalo de [python.org](https://www.python.org/downloads/) marcando *Add python.exe to PATH*.
 - La librería [`requests`](https://pypi.org/project/requests/): el `.bat` la instala sola la primera vez (`requirements.txt`).
+- Solo para el encriptado: [`PyNaCl`](https://pypi.org/project/PyNaCl/) y [`cryptography`](https://pypi.org/project/cryptography/). Las instala `sync_pcloud_encriptado.bat` la primera vez.
 - Una cuenta de [pCloud](https://www.pcloud.com/).
 
 ## Ficheros
@@ -43,6 +45,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 | `sync_pcloud_crear_tarea.bat` + `.py` | Asistente que crea, cambia o borra la tarea programada `script_sync_pcloud`. Independiente del programa. |
 | `sync_pcloud.py` | El programa. |
 | `sync_pcloud_estadisticas.py` | Las estadísticas y el informe HTML. Opcional: si falta, se sincroniza igual (avisa). |
+| `sync_pcloud_encriptado.bat` + `.py` | Todo lo del encriptado: la clave, descifrar ficheros y carpetas, y activar o cambiar el encriptado de cada carpeta. El `.py` lo usa también el programa para encriptar al subir. |
 | `config.ini` | La configuración, con valores de ejemplo y todas las opciones explicadas. |
 | `key.ini` | *(Opcional, no viene en el repo)* lo crea el usuario si quiere: email y contraseña. |
 
@@ -125,6 +128,7 @@ Al final repite la comparación y, si todo coincide, escribe `VERIFICADO: nube y
 | `sync_pcloud.bat --auto` | Sin preguntas ni pausa (para automatizar). |
 | `sync_pcloud.bat --comparar tamano` / `sha1` | Ignora `comparar` del `config.ini` solo en esa ejecución. |
 | `sync_pcloud_crear_tarea.bat` | Asistente de la tarea programada. |
+| `sync_pcloud_encriptado.bat` | Menú del encriptado. También puedes **arrastrar** ficheros o carpetas encriptados encima para descifrarlos. |
 | `sync_pcloud.bat --informe` | Solo regenera `estadisticas.html` y lo abre. No inicia sesión ni sincroniza; funciona aunque haya otra ejecución en marcha. |
 
 Se pueden combinar: `sync_pcloud.bat --auto --comparar sha1`.
@@ -221,6 +225,55 @@ Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin es
 
 ---
 
+## Encriptado
+
+Cada carpeta `[sync ...]` puede subirse **encriptada**: se encripta en tu PC mientras se sube, y en pCloud solo queda el fichero encriptado. Sin la clave nadie puede abrirlo, tampoco pCloud.
+
+Todo se gestiona con **`sync_pcloud_encriptado.bat`**:
+
+```
+  ═══════════════════  sync_pcloud · ENCRIPTADO  ═══════════════════
+    1) Descifrar fichero(s)
+    2) Descifrar una carpeta (con sus subcarpetas)
+    3) Activar, desactivar o cambiar el encriptado de una carpeta sincronizada con la nube
+    4) Cambiar la clave
+    0) Salir
+```
+
+- **La primera vez** pide la clave (dos veces) y luego pregunta qué carpetas quieres encriptar. La clave se guarda en `config.ini` (`clave_encriptado`, en `[cuenta]`), cifrada con DPAPI: solo vale para tu usuario de Windows en ese PC. **Apúntala en un sitio seguro: si se pierde, nadie puede recuperar los ficheros encriptados.** En otro PC, la herramienta te la vuelve a pedir.
+- **1 y 2 (descifrar):** eliges con las ventanas de Windows el fichero o la carpeta, y dónde dejarlo descifrado. Con una carpeta recorre todas sus subcarpetas y deja el mismo árbol. Los ficheros que no estén encriptados se copian tal cual, nunca sobrescribe nada y avisa si la clave no es la correcta o el fichero está dañado. También puedes **arrastrar** ficheros o carpetas encima del `.bat`.
+- **3 (encriptado de una carpeta):** sin encriptar, encriptada con los nombres visibles (`documento.pdf.cry`) o encriptada con los nombres también encriptados (ilegibles en la web de pCloud). Al cambiarlo, **borra de pCloud el contenido de esa carpeta** (tras pedirte que escribas `SI`) y la próxima sincronización la vuelve a subir entera. Si no puede borrarlo, te dice que lo hagas desde la web.
+- **4 (cambiar la clave):** borra de pCloud el contenido de todas las carpetas encriptadas, para que se vuelvan a subir con la clave nueva. Así nunca quedan dos claves mezcladas.
+- Si hay una sincronización en marcha, las opciones 3 y 4 no cambian nada y te piden que esperes.
+
+En `config.ini` queda así (lo escribe la herramienta):
+
+```ini
+[sync Obra]
+local = D:\Obra
+remota = /Backup/Obra
+encriptado = si
+encriptar_nombres = no
+```
+
+**Cómo se comporta la sincronización con una carpeta encriptada:**
+
+- Compara sin descargar nada: el tamaño encriptado se calcula exacto. En modo `sha1` usa la huella guardada al subir; si no la tiene (por ejemplo, en un PC nuevo), lee solo los 32 primeros bytes del fichero en pCloud y vuelve a encriptar el fichero local para comparar.
+- **No mezcla claves**: en cada ejecución intenta descifrar el principio de un fichero que ya esté encriptado en esa carpeta. Si la clave actual no lo descifra (por ejemplo, porque en otro PC se escribió otra), esa carpeta no se sincroniza y te lo dice.
+- **Nunca sube en claro lo que debe ir encriptado**: si no hay clave, o no se puede leer, esa carpeta no se sincroniza (las demás sí) y el RESUMEN lo marca como error.
+- Lo que haya en la nube en el otro modo (ficheros sin encriptar en una carpeta encriptada, o `.cry` en una que ya no lo está) **no se toca**: avisa para que lo borres con la opción 3 o desde la web.
+- El test de bajada comprueba además que el fichero bajado se descifra bien con tu clave.
+- Los nombres encriptados tienen un límite de unos 143 caracteres por nombre; los que lo superan no se suben y se avisa.
+
+**Compatible con rclone.** El formato es el de [rclone crypt](https://rclone.org/crypt/) (XSalsa20-Poly1305 en bloques de 64 KiB, clave derivada con scrypt). Probado en los dos sentidos con rclone 1.68. Para descifrar con rclone, crea un remoto `crypt` sobre tu pCloud con tu misma clave como `password` y sin `password2`, y además:
+
+| En `config.ini` | En rclone |
+|---|---|
+| `encriptar_nombres = no` | `filename_encryption = off` y `suffix = .cry` |
+| `encriptar_nombres = si` | `filename_encryption = standard` y `directory_name_encryption = true` (los valores por defecto) |
+
+Con eso puedes incluso montar la carpeta encriptada como una unidad (`rclone mount`) y ver los ficheros descifrados al vuelo.
+
 ## Seguridades
 
 - **Una ejecución a la vez**: mientras corre, renueva cada 5 min un bloqueo de 10 min en `config.lock`. Tras un corte de luz o un cierre brusco no arranca otra hasta que vencen esos 10 minutos; nunca queda bloqueado para siempre.
@@ -230,6 +283,7 @@ Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin es
 - Si una subcarpeta local no se puede leer, **no se borra** su copia en la nube.
 - Los ficheros **en uso** o **recién modificados** no se suben a medias: se dejan para la próxima ejecución.
 - Al sobrescribir un fichero, pCloud guarda la versión anterior como **revisión**.
+- Una carpeta marcada para encriptar **nunca se sube sin encriptar**: sin clave, no se sincroniza.
 
 ## Códigos de salida
 
@@ -246,6 +300,7 @@ Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin es
 
 - **"No hay una sesión válida de pCloud" (código 5)**: la sesión caducó o se cerró en la web. Repite el paso 2 y ejecuta a mano.
 - **"No se puede descifrar la sesión guardada"**: se está ejecutando con otro usuario de Windows o en otro PC. Deja `sesion =` vacío y vuelve a iniciar sesión con el usuario correcto.
+- **"marcada para subirse ENCRIPTADA, pero no hay clave" o "la clave guardada no se puede leer"**: abre `sync_pcloud_encriptado.bat` y escribe la clave (en otro PC, la misma de siempre).
 - **"Ya hay otra ejecución en marcha" / "se cortó sin terminar" (código 4)**: es normal. Espera a que termine la otra, o a que pasen los 10 minutos tras un corte.
 
 ## Limitaciones
@@ -253,7 +308,7 @@ Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin es
 - **Una subida cortada empieza desde cero** en la siguiente ejecución: la API pública de pCloud no documenta subidas reanudables. No se corrompe nada; el fichero incompleto se detecta por tamaño o SHA-1 y se repite.
 - **El login con contraseña no admite 2FA** (pCloud responde siempre *Please provide 'code'*). Con 2FA usa OAuth o el token del navegador.
 - Solo **Windows**. En otros sistemas el programa funciona, pero guarda la sesión **sin cifrar**.
-- Sincronización **en un solo sentido** (local → nube). Para comparar no descarga nada; lo único que baja es el test de bajada (se descarta al leerlo, y se desactiva con `test_bajada_segundos = 0`).
+- Sincronización **en un solo sentido** (local → nube). Para comparar no descarga nada; lo único que baja es el test de bajada (se descarta al leerlo, y se desactiva con `test_bajada_segundos = 0`) y, en carpetas encriptadas con `comparar = sha1`, los 32 primeros bytes de los ficheros que no estén en la caché.
 - El **espacio de la cuenta** es el total que informa pCloud (todo lo de la cuenta), no solo lo que sincroniza este programa.
 
 ## Licencia
