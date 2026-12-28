@@ -91,7 +91,7 @@ try:
 except ImportError:
     ENC = None
 
-VERSION = "2.15"
+VERSION = "2.16"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -910,9 +910,9 @@ def linea_progreso(etiqueta, ancho_et, hecho, total, vel, resto_txt, cola=""):
     [1/2] [█████████░░░]  77.04%   241.60 GB de 313.6 GB    1.4 MB/s   quedan 14 h 07 min  · nombre
     """
     frac = hecho / max(total, 1)
-    vel_txt = f"{legible(vel)}/s" if vel is not None else ""
+    vel_txt = velocidad(vel) if vel is not None else ""
     txt = (f"{etiqueta:<{ancho_et}} {barra(frac, 12)} {frac * 100:6.2f}%  "
-           f"{preciso(hecho):>10} de {legible(total):<9} {vel_txt:>11}   {resto_txt}")
+           f"{preciso(hecho):>10} de {legible(total):<9} {vel_txt:>22}   {resto_txt}")
     return txt + (f"  · {cola}" if cola else "")
 
 
@@ -922,6 +922,12 @@ def rango_fin(seg_a, seg_b):
     dia_a, _, hm_a = a.rpartition(" ")
     dia_b, _, hm_b = b.rpartition(" ")
     return f"entre {a} y {hm_b}" if dia_a == dia_b else f"entre {a} y {b}"
+
+
+def velocidad(bps):
+    """'1.4 MB/s (12 Mbps)': las dos unidades, como en el informe."""
+    mbps = bps * 8 / 1e6
+    return f"{legible(bps)}/s ({mbps:.1f} Mbps)" if mbps < 10 else f"{legible(bps)}/s ({mbps:.0f} Mbps)"
 
 
 def legible(n):
@@ -1177,13 +1183,19 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
     enc = {"cif": Cifrador, "nombres": bool} si esta carpeta se sube encriptada."""
     t0 = time.time()
 
+    def motivo(texto):
+        if ej:
+            ej.motivo = texto
+
     if not os.path.isdir(local_raiz):
         log.error("La carpeta local NO existe o no está accesible: %s", local_raiz)
         log.error("Abortado (si fuera un disco desconectado, se borraría toda la nube).")
+        motivo(f"la carpeta local no existe o no está accesible ({local_raiz})")
         return 3, 0, []
     remota_raiz = "/" + remota_raiz.strip().strip("/")
     if remota_raiz == "/":
         log.error("La ruta remota no puede ser la raíz '/' de pCloud. Abortado.")
+        motivo("la carpeta de la nube no puede ser la raíz /")
         return 2, 0, []
 
     # ===================== [1/5] LOCAL ======================================
@@ -1191,6 +1203,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
     loc, ilegibles = escanear_local(ruta_larga_windows(local_raiz), excluido)
     if "" in ilegibles:
         log.error("No se puede leer la carpeta raíz local. Abortado.")
+        motivo(f"no se puede leer la carpeta local ({local_raiz})")
         return 3, 0, []
     n_loc = sum(1 for v in loc.values() if not v["dir"])
     log.info("%s→ %d ficheros, %d carpetas, %s", SANGRIA, n_loc, len(loc) - n_loc,
@@ -1249,6 +1262,14 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
     log.info("%s→ %d ficheros, %d carpetas, %s", SANGRIA, n_rem, len(rem) - n_rem,
              legible(sum(v.get("size", 0) for v in rem.values())))
 
+    if ej:
+        # El fichero más grande que ya hay en la nube: por si lo que se sube en esta
+        # ejecución es pequeño, el test de bajada usa este para medir bien.
+        mayor = max(((v["size"], rel) for rel, v in rem.items() if not v["dir"]), default=None)
+        if mayor:
+            ej.mayor_nube = (mayor[0], rem[mayor[1]]["id"], ver(mayor[1]))
+        ej.cif = enc["cif"] if enc else None
+
     # ¿La clave actual descifra lo que ya hay encriptado? (por si se escribió otra
     # clave en otro PC: con nombres visibles y comparando por tamaño no se notaría
     # y se mezclarían dos claves en la misma carpeta). Se baja solo el primer bloque
@@ -1272,6 +1293,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                           "de pCloud (por ejemplo %s). ¿Se escribió otra clave? NO se sincroniza esta carpeta, "
                           "para no mezclar dos claves. Escribe la clave de siempre con "
                           "sync_pcloud_encriptado.bat; si de verdad quieres otra, usa su opción 4.", rel)
+                motivo("la clave de encriptado actual no descifra lo que ya hay en la nube")
                 return 2, 0, []
             break
 
@@ -1539,6 +1561,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         log.error("Se borrarían %d ficheros en la nube y el límite es max_borrados = %d.",
                   n_borrados, opc["max_borrados"])
         log.error("Abortado sin tocar nada. Revisa con --simular y sube el límite si es correcto.")
+        motivo(f"se iban a borrar {n_borrados} ficheros de la nube y el límite es max_borrados = {opc['max_borrados']}")
         return 3, 0, []
 
     if simular:
@@ -1732,8 +1755,8 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                     panel["hechos_bytes"] += l["size"]
                     panel["hechos"] += 1
                 registrar("OK", intento, dt, a.get("pico") or l["size"] / dt, meta.get("fileid"))
-                log.info("%s OK  %s  (%s en %s, %s/s)%s%s", etiqueta, vr,
-                         legible(l["size"]), duracion(dt), legible(l["size"] / dt),
+                log.info("%s OK  %s  (%s en %s, %s)%s%s", etiqueta, vr,
+                         legible(l["size"]), duracion(dt), velocidad(l["size"] / dt),
                          "  · encriptado" if enc else "",
                          "  · verificado: SHA-1 igual en local y en nube" if opc["verificar"] else "")
                 return True
@@ -1791,18 +1814,33 @@ def abrir_estadisticas(ruta_config):
         return None
 
 
+MIN_TEST_BAJADA = 100 * 1024 * 1024    # por debajo, el test usa un fichero más grande de la nube
+MIN_SEG_MEDIDA = 1.0                   # menos tiempo que esto no da una velocidad fiable
+
+
 def test_bajada(api, est, ejecuciones, segundos, encriptados=None):
-    """Baja durante `segundos` el fichero más grande subido en esta ejecución,
-    leyendo y descartando (no escribe nada en disco). Mide la velocidad de
-    bajada y comprueba que pCloud sirve ese fichero. Si falla, solo avisa."""
-    candidatos = [(b, fid, nombre, ej) for ej in ejecuciones for (b, fid, nombre) in ej.subidos_ok if b > 0]
-    if not candidatos:
+    """Si en esta ejecución se ha subido algo, baja durante `segundos` el fichero
+    más grande subido (o, si es menor de 100 MB, el más grande que haya en la nube
+    en estas carpetas), leyendo y descartando: no escribe nada en disco. Mide la
+    velocidad de bajada y comprueba que pCloud lo sirve. Si falla, solo avisa."""
+    encriptados = encriptados or {}
+    subidos = [(b, fid, nombre, ej, encriptados.get(fid)) for ej in ejecuciones
+               for (b, fid, nombre) in ej.subidos_ok if b > 0]
+    if not subidos:
         return
-    tam, fid, nombre, ej = max(candidatos, key=lambda x: x[0])
+    tam, fid, nombre, ej, cif = max(subidos, key=lambda x: x[0])
+    origen = "del fichero recién subido"
+    if tam < MIN_TEST_BAJADA:
+        en_nube = [(m[0], m[1], m[2], e, getattr(e, "cif", None)) for e in ejecuciones
+                   for m in [getattr(e, "mayor_nube", None)] if m]
+        if en_nube:
+            grande = max(en_nube, key=lambda x: x[0])
+            if grande[0] > tam:
+                tam, fid, nombre, ej, cif = grande
+                origen = "del fichero más grande de la nube (lo subido era pequeño)"
     log.info("")
-    log.info("[BAJADA] Test de bajada (%s) del fichero recién subido: %s (%s)", duracion(segundos), nombre, legible(tam))
+    log.info("[BAJADA] Test de bajada (%s) %s: %s (%s)", duracion(segundos), origen, nombre, legible(tam))
     bajado, t_ini = 0, None
-    cif = (encriptados or {}).get(fid)
     inicio = b""                       # principio del fichero, para probar a descifrarlo
     try:
         r = api.call("getfilelink", fileid=fid)
@@ -1818,16 +1856,19 @@ def test_bajada(api, est, ejecuciones, segundos, encriptados=None):
                 if ahora - t_aviso >= AVISO_PROGRESO_SEG:
                     t_aviso = ahora
                     t = ahora - t_ini
-                    log.info("BAJADA %s %6.2f%% del test   %s bajados en %s   %s/s (%s Mbps)",
+                    log.info("BAJADA %s %6.2f%% del test   %s bajados en %s   %s",
                              barra(t / segundos, 12), min(100, 100 * t / segundos), preciso(bajado), duracion(t),
-                             legible(bajado / t), f"{bajado * 8 / t / 1e6:.0f}", extra=progreso_extra())
+                             velocidad(bajado / t), extra=progreso_extra())
                 if ahora - t_ini >= segundos:
                     break
         seg = max(time.time() - t_ini, 0.001)
         completo = bajado >= tam
-        log.info("[BAJADA] OK: %s en %s → %s/s (%s Mbps)%s. pCloud sirve el fichero recién subido.",
-                 legible(bajado), duracion(seg), legible(bajado / seg), f"{bajado * 8 / seg / 1e6:.0f}",
-                 " (fichero completo)" if completo else "")
+        if seg < MIN_SEG_MEDIDA:
+            log.info("[BAJADA] OK: %s en %s%s. pCloud sirve el fichero; es demasiado pequeño para medir la "
+                     "velocidad.", legible(bajado), duracion(seg), " (fichero completo)" if completo else "")
+        else:
+            log.info("[BAJADA] OK: %s en %s → %s%s. pCloud sirve el fichero.",
+                     legible(bajado), duracion(seg), velocidad(bajado / seg), " (fichero completo)" if completo else "")
         if cif:
             try:
                 n = min(len(inicio), ENC.CABECERA + ENC.FIRMA + ENC.BLOQUE)
@@ -1863,7 +1904,8 @@ def cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config):
     if opc.get("estadisticas_nube"):
         otros = estadisticas_en_nube(api, est, opc, ruta_config)
     ruta_html = rutas_estadisticas(ruta_config)[1]
-    if est.generar_html(ruta_html, VERSION, otros, bool(opc.get("estadisticas_nube")), opc.get("equipo", "")):
+    if est.generar_html(ruta_html, VERSION, otros, bool(opc.get("estadisticas_nube")), opc.get("equipo", ""),
+                        enlaces_informe(opc)):
         log.info("[ESTADÍSTICAS] Actualizado %s", ruta_html)
     est.cerrar()
 
@@ -1872,6 +1914,38 @@ def cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config):
 #  Estadísticas de varios equipos en pCloud (estadisticas_nube)
 # =========================================================================== #
 CADA_SUBIDA_SIN_CAMBIOS = 6 * 3600     # señal de vida aunque no haya cambios
+DIAS_LOG_NUBE = 7                      # días de log que se suben a la nube
+
+
+def log_ultimos_dias(ruta, dias):
+    """Las líneas de los últimos 'dias' días de sync_pcloud.log (y sus copias
+    rotadas .1, .2...), de la más antigua a la más reciente. Las líneas sin fecha
+    (p. ej. las de un error) van con la última línea con fecha."""
+    limite = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - dias * 86400))
+    rutas = [f"{ruta}.{i}" for i in range(20, 0, -1) if os.path.exists(f"{ruta}.{i}")] + [ruta]
+    salida, dentro = [], False
+    for r in rutas:
+        try:
+            with open(r, encoding="utf-8", errors="replace") as f:
+                for linea in f:
+                    m = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ", linea)
+                    if m:
+                        dentro = m.group(1) >= limite
+                    if dentro:
+                        salida.append(linea)
+        except OSError:
+            continue
+    return "".join(salida)
+
+
+def enlaces_informe(opc):
+    """Enlace al log de este equipo para el informe (file:///...)."""
+    import pathlib
+    ruta = opc.get("fichero_log") or ""
+    try:
+        return {"log_local": pathlib.Path(ruta).resolve().as_uri()} if ruta and os.path.exists(ruta) else {}
+    except Exception:  # noqa
+        return {}
 
 
 def nombre_pc():
@@ -1934,31 +2008,44 @@ def estadisticas_en_nube(api, est, opc, ruta_config):
             if m:
                 nube.setdefault(m.group(1), []).append(c)
 
-        # --- subir las de este equipo -------------------------------------
+        # --- subir las de este equipo (y su log de los últimos 7 días) -----
+        est.poner_meta("nube_carpeta_id", fid)          # para el enlace «Ver log en pCloud»
+        base_mio = f"{codigo}_{nombre_fichero_seguro(opc['equipo'])}"
         propios = nube.pop(codigo, [])
-        actual = next((c for c in propios if c["name"] == mio), None)
+        logs = [c for c in ficheros if c["name"].startswith(codigo + "_") and c["name"].endswith(".log.txt")]
         renombrado = False
-        if actual is None and propios:
-            # Se cambió el nombre del equipo: se renombra el fichero, no se crea otro.
-            viejo = propios[0]
-            api.call("renamefile", fileid=viejo["fileid"], toname=mio)
-            log.info("[ESTADÍSTICAS] Nube: renombrado %s → %s", viejo["name"], mio)
-            actual = dict(viejo, name=mio)
-            renombrado = True             # dentro va el nombre del equipo: hay que subirla de nuevo
-        for sobra in (c for c in propios if actual is None or c["fileid"] != actual["fileid"]):
-            api.call("deletefile", fileid=sobra["fileid"])     # duplicados de este mismo equipo
+        actual = {}
+        for ext, lista in ((".db.gz", propios), (".log.txt", logs)):
+            mio_k = base_mio + ext
+            act = next((c for c in lista if c["name"] == mio_k), None)
+            if act is None and lista:
+                # Se cambió el nombre del equipo: se renombra el fichero, no se crea otro.
+                viejo = lista[0]
+                api.call("renamefile", fileid=viejo["fileid"], toname=mio_k)
+                log.info("[ESTADÍSTICAS] Nube: renombrado %s → %s", viejo["name"], mio_k)
+                act = dict(viejo, name=mio_k)
+                renombrado = True         # dentro va el nombre del equipo: hay que subirla de nuevo
+            for sobra in (c for c in lista if act is None or c["fileid"] != act["fileid"]):
+                api.call("deletefile", fileid=sobra["fileid"])     # duplicados de este mismo equipo
+            actual[ext] = act
+        mio = base_mio + ".db.gz"
         ultima = float(est.meta("nube_ultima_subida", 0) or 0)
-        if est.hubo_cambios or actual is None or renombrado or time.time() - ultima >= CADA_SUBIDA_SIN_CAMBIOS:
+        if est.hubo_cambios or actual[".db.gz"] is None or renombrado or \
+                time.time() - ultima >= CADA_SUBIDA_SIN_CAMBIOS:
             tmp = os.path.join(local, mio + ".subiendo")
             try:
                 est.exportar(tmp, VERSION)
                 api.subir(fid, mio, tmp, time.time())
+                if opc.get("fichero_log") and os.path.exists(opc["fichero_log"]):
+                    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(log_ultimos_dias(opc["fichero_log"], DIAS_LOG_NUBE))
+                    api.subir(fid, base_mio + ".log.txt", tmp, time.time())
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
             est.poner_meta("nube_ultima_subida", int(time.time()))
-            log.info("[ESTADÍSTICAS] Nube: subidas las de este equipo (%s) a pCloud:%s/%s",
-                     opc["equipo"], remota, mio)
+            log.info("[ESTADÍSTICAS] Nube: subidas las de este equipo (%s), estadísticas y log de los últimos %d "
+                     "días, a pCloud:%s", opc["equipo"], DIAS_LOG_NUBE, remota)
 
         # --- bajar las de los demás que hayan cambiado ---------------------
         ruta_indice = os.path.join(local, "indice.json")
@@ -2025,7 +2112,7 @@ def generar_informe(ruta_config, abrir=True, opc=None):
         return 2
     multi = bool(opc.get("estadisticas_nube"))
     otros = copias_locales_equipos(ruta_config, est.meta("codigo")) if multi else []
-    ok = est.generar_html(ruta_html, VERSION, otros, multi, opc.get("equipo", ""))
+    ok = est.generar_html(ruta_html, VERSION, otros, multi, opc.get("equipo", ""), enlaces_informe(opc))
     est.cerrar()
     if not ok:
         return 2
@@ -2107,12 +2194,13 @@ def main():
     h1.setFormatter(_FormatoConsola())
     log.addHandler(h1)
 
-    if args.informe:
-        return generar_informe(ruta_config, abrir=not args.auto, opc=opc)
-
     fichero_log = o.get("log", "sync_pcloud.log").strip()
     if fichero_log and not os.path.isabs(fichero_log):
         fichero_log = os.path.join(base, fichero_log)
+    opc["fichero_log"] = fichero_log
+
+    if args.informe:
+        return generar_informe(ruta_config, abrir=not args.auto, opc=opc)
     try:
         log_max = max(0.0, float(o.get("log_max_mb", "10"))) * 1024 * 1024
         log_copias = max(0, int(o.get("log_copias", "3")))
@@ -2245,6 +2333,10 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                     peor = max(peor, 2)
                     resumen.append((nombre, remota, "ERROR: sin clave de encriptado, no se tocó nada",
                                     time.time() - t_job))
+                    if est:
+                        ej = est.ejecucion(nombre, remota, opc["paralelas"])
+                        ej.motivo = f"está marcada para encriptar, pero {motivo_sin_clave}"
+                        ej.fin("ERROR")
                     continue
                 enc = {"cif": cifrador, "nombres": nombres}
             ej = est.ejecucion(nombre, remota, opc["paralelas"]) if est else None
@@ -2267,6 +2359,8 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                 except Exception as e:  # noqa
                     log.exception("[%s] Error inesperado: %s", nombre, e)
                     rc, acciones, pend = 2, -1, []
+                    if ej:
+                        ej.motivo = f"error inesperado: {e}"
                 if rc in (2, 3) or simular:
                     break
                 if acciones == 0:

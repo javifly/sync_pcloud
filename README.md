@@ -166,9 +166,9 @@ Cada pasada tiene 5 fases (`[1/5] LOCAL`, `[2/5] NUBE`, `[3/5] COMPARAR`, `[4/5]
 
 ```
 ─── 2026-10-23 02:09:27 ───
-[1/2] [█████████░░░]  77.04%   241.60 GB de 313.6 GB     1.4 MB/s   quedan 14 h 07 min    · Copia A 2026-10-06 (Completo).7z
-[2/2] [██████░░░░░░]  51.29%   241.44 GB de 470.7 GB     1.4 MB/s   quedan 44 h 58 min    · Copia B 2026-10-08 (Completo).7z
-TOTAL [███████░░░░░]  61.59%   483.04 GB de 784.3 GB     2.9 MB/s   quedan entre 29 h 32 min y 44 h 58 min – fin estimado entre mañana 07:42 y 23:07  · 0 de 2 terminados
+[1/2] [█████████░░░]  77.04%   241.60 GB de 313.6 GB     1.4 MB/s (12 Mbps)   quedan 14 h 07 min    · Copia A 2026-10-06 (Completo).7z
+[2/2] [██████░░░░░░]  51.29%   241.44 GB de 470.7 GB     1.4 MB/s (12 Mbps)   quedan 44 h 58 min    · Copia B 2026-10-08 (Completo).7z
+TOTAL [███████░░░░░]  61.59%   483.04 GB de 784.3 GB     2.9 MB/s (24 Mbps)   quedan entre 29 h 32 min y 44 h 58 min – fin estimado entre mañana 07:42 y 23:07  · 0 de 2 terminados
 ```
 
 Con varias subidas a la vez, el fin estimado es un margen: la primera hora supone que, al acabar un fichero, los demás aprovechan su velocidad; la segunda, que cada uno sigue a su ritmo. `esperando a pCloud` significa que el fichero ya se envió entero y pCloud lo está guardando.
@@ -203,21 +203,22 @@ Con `estadisticas = si` (por defecto), cada ejecución guarda en `estadisticas.d
 
 Las ejecuciones que no hacen nada (nube = local) no se guardan, para no llenarlo de filas vacías. Si una ejecución se corta, en la siguiente aparece como `CORTADA` con lo que llegó a subir. Las ejecuciones con `--simular` no se guardan.
 
-**Test de bajada.** Al terminar, si se ha subido algo, descarga durante `test_bajada_segundos` (120 por defecto) el fichero más grande de esa ejecución: lo lee y lo descarta, no ocupa disco. Mide la velocidad de bajada y comprueba que pCloud sirve el fichero recién subido. Si falla, solo avisa (no cambia el código de salida). `0` lo desactiva.
+**Test de bajada.** Al terminar, si se ha subido algo, descarga durante `test_bajada_segundos` (120 por defecto) el fichero más grande de esa ejecución: lo lee y lo descarta, no ocupa disco. Si lo subido no llega a 100 MB, usa el fichero más grande que ya haya en la nube en las carpetas de esa ejecución, para que la medida sea fiable. Mide la velocidad de bajada y comprueba que pCloud sirve el fichero. Si baja en menos de 1 segundo, se anota como «fichero demasiado pequeño para medir» y no cuenta en las gráficas. Si falla, solo avisa (no cambia el código de salida). `0` lo desactiva.
 
 ```
 [CUENTA] Espacio usado en pCloud: 1.4 TB de 2.0 TB (69.0 %)
 [BAJADA] Test de bajada (2 min) del fichero recién subido: Copia 2026-11-21 (Completo).7z (38.2 GB)
-[BAJADA] OK: 11.2 GB en 2 min → 96.0 MB/s (805 Mbps). pCloud sirve el fichero recién subido.
+[BAJADA] OK: 11.2 GB en 2 min → 96.0 MB/s (805 Mbps). pCloud sirve el fichero.
 [ESTADÍSTICAS] Actualizado C:\sync_pcloud\estadisticas.html
 ```
 
 **El informe (`estadisticas.html`)**
 
-- **Avisos** arriba: carpetas sin una copia correcta en más de 24 h, última ejecución con errores o abortada, último test de bajada fallido, cuenta al 90 % o más.
-- **Tarjetas**: espacio de la cuenta con previsión de cuándo se llena, última copia correcta de cada carpeta, subido y borrado hoy / este mes / este año, velocidad media y pico de los últimos 30 días, último test de bajada.
+- **Avisos** arriba: carpetas sin una copia correcta en más de 24 h, última ejecución con errores o abortada (con el **motivo**, por ejemplo «la carpeta local no existe o no está accesible (\\NAS\copias)» o «se iban a borrar 350 ficheros de la nube y el límite es max_borrados = 200»), último test de bajada fallido, cuenta al 90 % o más.
+- **Tarjetas**: espacio de la cuenta con previsión de cuándo se llena, última copia correcta de cada carpeta (con varios equipos, agrupada por equipo), subido y borrado hoy / este mes / este año, velocidad media y pico de los últimos 30 días, último test de bajada.
 - **Gráficas**: volumen diario (30 días), mensual (con el acumulado) y anual; espacio de la cuenta; velocidad por ejecución (subida media, pico y bajada); minuto a minuto de una ejecución; velocidad media por hora del día y por día de la semana.
-- **Filtros**: carpeta, periodo (7, 30, 90, 365 días, todo o entre dos fechas), MB/s o Mbps y qué series de velocidad mostrar. Se recuerdan al volver a abrir.
+- **Filtros**: carpeta, periodo (7, 30, 90, 365 días, todo o entre dos fechas), Mbps o MB/s y qué series de velocidad mostrar. Se recuerdan al volver a abrir, salvo la unidad: siempre abre en Mbps.
+- **Ver log local**: enlace a `sync_pcloud.log` de este equipo.
 - **Tablas** de ficheros subidos, borrados, ejecuciones y tests de bajada, con búsqueda y orden por columnas.
 - **Exportar a Excel**: descarga un `.xlsx` con **lo que estás viendo** (con los filtros aplicados), una hoja por tabla.
 - Tema claro u oscuro según el de Windows. Las unidades se ajustan solas (MB, GB, TB, PB).
@@ -237,7 +238,8 @@ equipo = Oficina                                ; vacío = el nombre del PC en W
 - En cada ejecución baja las de los demás que hayan cambiado, a la carpeta `estadisticas_equipos` (junto a `config.ini`). Cada equipo solo escribe su fichero: nunca se pisan.
 - El informe tiene dos botones: **GENERAL**, que es la suma de todos los equipos y sale siempre al abrir, y **LOCAL**, solo este equipo. En GENERAL las carpetas salen como «Equipo · carpeta», las velocidades y los tests de bajada tienen una línea por equipo (cada uno tiene su conexión), el espacio de la cuenta se cuenta una sola vez y el Excel lleva una columna Equipo.
 - Avisos nuevos: un equipo que lleva más de 12 horas sin actualizar sus estadísticas, o que usa una versión más antigua del programa.
-- Si cambias `equipo =`, su fichero en la nube se renombra (el código no cambia). Si copias la carpeta del programa a otro PC, allí se crea un código nuevo. Para quitar un equipo retirado, borra su fichero de esa carpeta de pCloud.
+- **Logs**: junto a su base, cada equipo sube un fichero de texto con su log de los **últimos 7 días** (`20261228-7f3a9c_Oficina.log.txt`). En los avisos y en «Última copia correcta», **Ver log en pCloud** abre esa carpeta en la web de pCloud, para leer el log de cualquier equipo desde el tuyo. Los logs no se bajan: solo se leen en pCloud.
+- Si cambias `equipo =`, sus ficheros en la nube se renombran (el código no cambia). Si copias la carpeta del programa a otro PC, allí se crea un código nuevo. Para quitar un equipo retirado, borra su fichero de esa carpeta de pCloud.
 - La carpeta tiene que estar fuera de todas las `remota` (el espejo la borraría): si no, el programa avisa y las estadísticas se quedan solo en local.
 - En las carpetas con `encriptar_nombres = si`, lo que se sube a la nube no lleva los nombres de los ficheros: los demás equipos ven «(nombre oculto)». En tu propio equipo los ves siempre.
 - `--informe` usa las copias que ya tenga de los demás, sin conectarse.
