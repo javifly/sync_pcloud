@@ -38,6 +38,9 @@ ESTADÍSTICAS (sync_pcloud_estadisticas.py, junto a este fichero): cada
 ejecución guarda velocidades, volúmenes subidos/borrados y el espacio de la
 cuenta en estadisticas.db, hace un test de bajada del fichero más grande que
 haya subido y regenera estadisticas.html (gráficas, filtros, exportar a Excel).
+Con "estadisticas_nube" en config.ini, además sube las de este equipo a esa
+carpeta de pCloud y baja las de los demás: el informe muestra GENERAL (todos
+los equipos) y LOCAL (solo este).
 
 USO:
   python sync_pcloud.py [--config config.ini] [--simular] [--auto] [--informe]
@@ -63,6 +66,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -87,7 +91,7 @@ try:
 except ImportError:
     ENC = None
 
-VERSION = "2.12"
+VERSION = "2.15"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -479,6 +483,16 @@ class PCloud:
             return self._check("uploadfile", r)["metadata"][0], sha, n, None
 
         return self._reintentar("uploadfile", _una_vez, intentos)
+
+    def descargar(self, fileid, ruta, timeout=(30, 300)):
+        """Baja un fichero de la nube entero a 'ruta'."""
+        r = self.call("getfilelink", fileid=fileid)
+        url = f"{urlparse(self.base).scheme or 'https'}://{r['hosts'][0]}{r['path']}"
+        with self.s.get(url, stream=True, timeout=timeout) as resp:
+            resp.raise_for_status()
+            with open(ruta, "wb") as f:
+                for trozo in resp.iter_content(1 << 20):
+                    f.write(trozo)
 
     def cabecera(self, fileid, n=32):
         """Primeros n bytes de un fichero de la nube (sin bajarlo entero)."""
@@ -1824,10 +1838,12 @@ def test_bajada(api, est, ejecuciones, segundos, encriptados=None):
             except Exception as e:  # noqa
                 log.warning("[BAJADA] OJO: el fichero bajado NO se pudo descifrar con la clave actual (%s).",
                             e.__class__.__name__ if not str(e) else e)
-        est.bajada(ej.id, ej.carpeta, nombre, bajado, seg, "OK", "fichero completo" if completo else "")
+        est.bajada(ej.id, ej.carpeta, nombre, bajado, seg, "OK", "fichero completo" if completo else "",
+                   oculto=getattr(ej, "oculto", False))
     except Exception as e:  # noqa
         log.warning("[BAJADA] El test de bajada falló: %s (solo es un aviso; la copia está verificada por SHA-1)", e)
-        est.bajada(ej.id, ej.carpeta, nombre, bajado, (time.time() - t_ini) if t_ini else 0, "FALLO", str(e))
+        est.bajada(ej.id, ej.carpeta, nombre, bajado, (time.time() - t_ini) if t_ini else 0, "FALLO", str(e),
+                   oculto=getattr(ej, "oculto", False))
 
 
 def cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config):
@@ -1843,14 +1859,158 @@ def cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config):
         log.warning("[CUENTA] No se pudo leer el espacio de la cuenta: %s", e)
     if opc["test_bajada"] > 0:
         test_bajada(api, est, ejecuciones, opc["test_bajada"], opc.get("encriptados", {}))
+    otros = []
+    if opc.get("estadisticas_nube"):
+        otros = estadisticas_en_nube(api, est, opc, ruta_config)
     ruta_html = rutas_estadisticas(ruta_config)[1]
-    if est.generar_html(ruta_html, VERSION):
+    if est.generar_html(ruta_html, VERSION, otros, bool(opc.get("estadisticas_nube")), opc.get("equipo", "")):
         log.info("[ESTADÍSTICAS] Actualizado %s", ruta_html)
     est.cerrar()
 
 
-def generar_informe(ruta_config, abrir=True):
-    """--informe: regenera estadisticas.html con lo guardado (no conecta ni sincroniza)."""
+# =========================================================================== #
+#  Estadísticas de varios equipos en pCloud (estadisticas_nube)
+# =========================================================================== #
+CADA_SUBIDA_SIN_CAMBIOS = 6 * 3600     # señal de vida aunque no haya cambios
+
+
+def nombre_pc():
+    return (os.environ.get("COMPUTERNAME") or socket.gethostname() or "equipo").strip()
+
+
+def nombre_fichero_seguro(nombre):
+    """Nombre de equipo apto para un nombre de fichero en Windows y pCloud."""
+    n = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", nombre).strip(" .")
+    return (n or "equipo")[:60]
+
+
+def problema_carpeta_estadisticas(ruta, trabajos):
+    """None si la carpeta de estadísticas de la nube es válida; si no, el motivo.
+    No puede ser la raíz ni estar dentro de ninguna 'remota' (el espejo la vería
+    como sobrante y la borraría) ni contener ninguna."""
+    r = _norm_remota(ruta)
+    if r == "/":
+        return "no puede ser la raíz / de pCloud"
+    for nombre, sec in trabajos:
+        r2 = _norm_remota(sec.get("remota", ""))
+        if r == r2 or r.startswith(r2 + "/"):
+            return f"está dentro de la carpeta de [sync {nombre}] ({sec.get('remota', '').strip()}), que la borraría"
+        if r2.startswith(r + "/"):
+            return f"contiene la carpeta de [sync {nombre}] ({sec.get('remota', '').strip()})"
+    return None
+
+
+def carpeta_equipos(ruta_config):
+    return os.path.join(os.path.dirname(os.path.abspath(ruta_config)), "estadisticas_equipos")
+
+
+def copias_locales_equipos(ruta_config, codigo_propio=None):
+    """Bases de los demás equipos ya bajadas (estadisticas_equipos\\<código>.db)."""
+    d = carpeta_equipos(ruta_config)
+    if not os.path.isdir(d):
+        return []
+    return sorted(os.path.join(d, f) for f in os.listdir(d)
+                  if f.endswith(".db") and f[:-3] != codigo_propio and re.fullmatch(r"\d{8}-[0-9a-f]{6}", f[:-3]))
+
+
+def estadisticas_en_nube(api, est, opc, ruta_config):
+    """Sube las estadísticas de este equipo (si cambiaron o cada 6 h) y baja las de
+    los demás que hayan cambiado. Devuelve las rutas locales de las de los demás.
+    Nunca rompe nada: si algo falla, avisa y usa las copias que ya hubiera."""
+    import gzip
+    import shutil
+    local = carpeta_equipos(ruta_config)
+    try:
+        os.makedirs(local, exist_ok=True)
+        codigo = est.identidad(opc["equipo"], nombre_pc())
+        mio = f"{codigo}_{nombre_fichero_seguro(opc['equipo'])}.db.gz"
+        remota = "/" + opc["estadisticas_nube"].strip().strip("/")
+        fid = api.call("createfolderifnotexists", path=remota)["metadata"]["folderid"]
+        contenido = api.call("listfolder", folderid=fid)["metadata"].get("contents", [])
+        ficheros = [c for c in contenido if not c.get("isfolder")]
+        nube = {}                         # código -> lista de ficheros con ese código
+        for c in ficheros:
+            m = ESTAD.PATRON_NUBE.match(c["name"])
+            if m:
+                nube.setdefault(m.group(1), []).append(c)
+
+        # --- subir las de este equipo -------------------------------------
+        propios = nube.pop(codigo, [])
+        actual = next((c for c in propios if c["name"] == mio), None)
+        renombrado = False
+        if actual is None and propios:
+            # Se cambió el nombre del equipo: se renombra el fichero, no se crea otro.
+            viejo = propios[0]
+            api.call("renamefile", fileid=viejo["fileid"], toname=mio)
+            log.info("[ESTADÍSTICAS] Nube: renombrado %s → %s", viejo["name"], mio)
+            actual = dict(viejo, name=mio)
+            renombrado = True             # dentro va el nombre del equipo: hay que subirla de nuevo
+        for sobra in (c for c in propios if actual is None or c["fileid"] != actual["fileid"]):
+            api.call("deletefile", fileid=sobra["fileid"])     # duplicados de este mismo equipo
+        ultima = float(est.meta("nube_ultima_subida", 0) or 0)
+        if est.hubo_cambios or actual is None or renombrado or time.time() - ultima >= CADA_SUBIDA_SIN_CAMBIOS:
+            tmp = os.path.join(local, mio + ".subiendo")
+            try:
+                est.exportar(tmp, VERSION)
+                api.subir(fid, mio, tmp, time.time())
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            est.poner_meta("nube_ultima_subida", int(time.time()))
+            log.info("[ESTADÍSTICAS] Nube: subidas las de este equipo (%s) a pCloud:%s/%s",
+                     opc["equipo"], remota, mio)
+
+        # --- bajar las de los demás que hayan cambiado ---------------------
+        ruta_indice = os.path.join(local, "indice.json")
+        try:
+            with open(ruta_indice, encoding="utf-8") as f:
+                indice = json.load(f)
+        except Exception:  # noqa
+            indice = {}
+        bajados = 0
+        for cod, lista in nube.items():
+            c = max(lista, key=lambda x: str(x.get("modified", "")))     # por si hubiera dos
+            dest = os.path.join(local, cod + ".db")
+            if indice.get(cod, {}).get("hash") == str(c.get("hash")) and os.path.exists(dest):
+                continue
+            tmp_gz, tmp_db = dest + ".gz.bajando", dest + ".bajando"
+            try:
+                api.descargar(c["fileid"], tmp_gz)
+                with gzip.open(tmp_gz, "rb") as g, open(tmp_db, "wb") as f:
+                    shutil.copyfileobj(g, f, 1 << 20)
+                if not ESTAD.base_valida(tmp_db, cod):
+                    raise ValueError("el fichero no es una base de estadísticas válida")
+                os.replace(tmp_db, dest)
+                indice[cod] = {"hash": str(c.get("hash")), "fichero": c["name"]}
+                bajados += 1
+            except Exception as e:  # noqa
+                log.warning("[ESTADÍSTICAS] Nube: no se pudo bajar %s (%s); se usa la copia anterior si la hay.",
+                            c["name"], e)
+            finally:
+                for x in (tmp_gz, tmp_db):
+                    if os.path.exists(x):
+                        os.remove(x)
+        # Equipos que ya no están en la nube: fuera también de aquí.
+        for cod in [k for k in indice if k not in nube]:
+            indice.pop(cod, None)
+        for ruta in copias_locales_equipos(ruta_config, codigo):
+            if os.path.basename(ruta)[:-3] not in nube:
+                os.remove(ruta)
+        with open(ruta_indice + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(indice, f)
+        os.replace(ruta_indice + ".tmp", ruta_indice)
+        if bajados:
+            log.info("[ESTADÍSTICAS] Nube: bajadas las de %d equipo(s) que habían cambiado.", bajados)
+    except Exception as e:  # noqa
+        log.warning("[ESTADÍSTICAS] Nube: no se pudieron sincronizar las estadísticas con pCloud (%s). "
+                    "El informe usa las copias que ya había.", e)
+    return copias_locales_equipos(ruta_config, est.meta("codigo"))
+
+
+def generar_informe(ruta_config, abrir=True, opc=None):
+    """--informe: regenera estadisticas.html con lo guardado (no conecta ni sincroniza).
+    Con estadisticas_nube usa las copias de los demás equipos que ya hay en local."""
+    opc = opc or {}
     if ESTAD is None:
         log.error("No se encuentra sync_pcloud_estadisticas.py junto al programa.")
         return 2
@@ -1863,7 +2023,9 @@ def generar_informe(ruta_config, abrir=True):
     except Exception as e:  # noqa
         log.error("No se puede abrir %s: %s", ruta_db, e)
         return 2
-    ok = est.generar_html(ruta_html, VERSION)
+    multi = bool(opc.get("estadisticas_nube"))
+    otros = copias_locales_equipos(ruta_config, est.meta("codigo")) if multi else []
+    ok = est.generar_html(ruta_html, VERSION, otros, multi, opc.get("equipo", ""))
     est.cerrar()
     if not ok:
         return 2
@@ -1926,6 +2088,8 @@ def main():
             "pasadas": max(1, int(o.get("pasadas_maximas", "3"))),
             "estadisticas": si(o.get("estadisticas", "si")),
             "test_bajada": max(0, int(o.get("test_bajada_segundos", "120"))),
+            "estadisticas_nube": o.get("estadisticas_nube", "").strip(),
+            "equipo": o.get("equipo", "").strip() or nombre_pc(),
         }
     except ValueError as e:
         print(f"config.ini: valor numérico no válido ({e})")
@@ -1944,7 +2108,7 @@ def main():
     log.addHandler(h1)
 
     if args.informe:
-        return generar_informe(ruta_config, abrir=not args.auto)
+        return generar_informe(ruta_config, abrir=not args.auto, opc=opc)
 
     fichero_log = o.get("log", "sync_pcloud.log").strip()
     if fichero_log and not os.path.isabs(fichero_log):
@@ -2007,6 +2171,12 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
         return 2
     if not validar_trabajos(trabajos):
         return 2
+    if opc["estadisticas_nube"]:
+        motivo = problema_carpeta_estadisticas(opc["estadisticas_nube"], trabajos)
+        if motivo:
+            log.warning("estadisticas_nube = %s: %s. Las estadísticas se quedan solo en este equipo.",
+                        opc["estadisticas_nube"], motivo)
+            opc["estadisticas_nube"] = ""
 
     cache_path = os.path.join(base, "cache_sha1.json")
     cache = {"local": {}, "remoto": {}}
@@ -2079,6 +2249,7 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                 enc = {"cif": cifrador, "nombres": nombres}
             ej = est.ejecucion(nombre, remota, opc["paralelas"]) if est else None
             if ej:
+                ej.oculto = bool(enc and nombres)   # sus nombres no se suben a las estadísticas de la nube
                 ejecuciones.append(ej)
             for pasada in range(1, max_pasadas + 1):
                 log.info("")

@@ -16,20 +16,33 @@ Qué se guarda (y cuánto tiempo):
   cuenta     espacio usado y total de la cuenta, por día ........ siempre
   estado     última ejecución y última copia correcta por carpeta
 
+Estadísticas de varios equipos (opcional, "estadisticas_nube" en config.ini):
+cada equipo sube a esa carpeta de pCloud una copia de su base (comprimida,
+"código_nombre.db.gz") y baja las de los demás a la carpeta estadisticas_equipos. El
+informe muestra GENERAL (todos los equipos) y LOCAL (solo este). En las
+carpetas con los nombres encriptados, la copia que se sube no lleva los
+nombres de los ficheros: solo "(nombre oculto)".
+
 Regla de oro: las estadísticas NUNCA rompen la copia. Si algo falla aquí,
 se avisa una vez y se desactivan para el resto de esa ejecución.
 
 Este fichero debe estar en la misma carpeta que sync_pcloud.py.
 """
 
+import gzip
 import json
 import logging
 import os
+import re
+import secrets
+import shutil
 import sqlite3
 import threading
 import time
 
-VERSION_ESQUEMA = 1
+VERSION_ESQUEMA = 2         # 2: columna "oculto" (nombres que no se suben a la nube)
+NOMBRE_OCULTO = "(nombre oculto)"
+PATRON_NUBE = re.compile(r"^(\d{8}-[0-9a-f]{6})_(.+)\.db\.gz$")
 DIAS_DETALLE = 365          # muestra, fichero, ejecucion y bajada
 MUESTRA_SEG = 60            # una muestra de velocidad por minuto
 log = logging.getLogger("sync_pcloud")
@@ -154,6 +167,13 @@ class Estadisticas:
                              (str(VERSION_ESQUEMA),))
             self.con.execute("INSERT OR IGNORE INTO meta VALUES ('creada', ?)",
                              (str(int(time.time())),))
+            for tabla in ("fichero", "bajada"):        # esquema 1 -> 2
+                cols = [r[1] for r in self.con.execute(f"PRAGMA table_info({tabla})")]
+                if "oculto" not in cols:
+                    self.con.execute(f"ALTER TABLE {tabla} ADD COLUMN oculto INTEGER NOT NULL DEFAULT 0")
+            self.con.execute("UPDATE meta SET valor=? WHERE clave='version_esquema' AND CAST(valor AS INTEGER) < ?",
+                             (str(VERSION_ESQUEMA), VERSION_ESQUEMA))
+        self.hubo_cambios = False      # ¿esta ejecución ha registrado algo? (para subirla a la nube)
         if mantenimiento:
             self._reparar_cortadas()
             self.podar()
@@ -202,6 +222,7 @@ class Estadisticas:
                     "SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(ficheros),0) FROM fichero "
                     "WHERE ejecucion_id=? AND accion='BORRADO'", (ej_id,)).fetchone()
                 fin = max(x for x in (ts0, ts_m, ts_f) if x is not None)
+                self.hubo_cambios = True
                 c.execute("UPDATE ejecucion SET ts_fin=?, resultado='CORTADA', enviado_bytes=?, "
                           "segundos_subida=?, pico_bps=?, subido_bytes=?, subido_ficheros=?, "
                           "borrado_bytes=?, borrado_ficheros=? WHERE id=?",
@@ -230,45 +251,98 @@ class Estadisticas:
             "ON CONFLICT (fecha) DO UPDATE SET ts=excluded.ts, usado=excluded.usado, total=excluded.total",
             (_fecha(ts), ts, int(usado), int(total))))
 
-    def bajada(self, ejecucion_id, carpeta, nombre, bytes_, segundos, resultado, detalle=""):
+    def bajada(self, ejecucion_id, carpeta, nombre, bytes_, segundos, resultado, detalle="", oculto=False):
+        self.hubo_cambios = True
         self._tx(lambda c: c.execute(
-            "INSERT INTO bajada (ts, ejecucion_id, carpeta, nombre, bytes, segundos, resultado, detalle) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO bajada (ts, ejecucion_id, carpeta, nombre, bytes, segundos, resultado, detalle, oculto) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (int(time.time()), ejecucion_id, carpeta, nombre, int(bytes_), float(segundos), resultado,
-             detalle[:500])))
+             detalle[:500], 1 if oculto else 0)))
+
+    # --- meta y varios equipos ----------------------------------------------
+    def meta(self, clave, defecto=None):
+        try:
+            with self._lock:
+                r = self.con.execute("SELECT valor FROM meta WHERE clave=?", (clave,)).fetchone()
+            return r[0] if r else defecto
+        except Exception:  # noqa
+            return defecto
+
+    def poner_meta(self, clave, valor):
+        self._tx(lambda c: c.execute("INSERT INTO meta (clave, valor) VALUES (?, ?) "
+                                     "ON CONFLICT (clave) DO UPDATE SET valor=excluded.valor", (clave, str(valor))))
+
+    def identidad(self, nombre_equipo, nombre_pc):
+        """Código de este equipo en la nube (AAAAMMDD-xxxxxx). Se crea una vez y se
+        guarda en la base junto al nombre del PC: si la base se copia a otro PC,
+        allí se crea uno nuevo (así dos equipos nunca comparten fichero)."""
+        codigo, pc = self.meta("codigo"), self.meta("codigo_pc")
+        if not codigo or not re.fullmatch(r"\d{8}-[0-9a-f]{6}", codigo) or (pc or "").lower() != nombre_pc.lower():
+            codigo = time.strftime("%Y%m%d") + "-" + secrets.token_hex(3)
+            self.poner_meta("codigo", codigo)
+            self.poner_meta("codigo_pc", nombre_pc)
+            self.poner_meta("nube_ultima_subida", 0)
+        self.poner_meta("equipo", nombre_equipo)
+        return codigo
+
+    def exportar(self, ruta_gz, version=""):
+        """Copia de la base para subirla a la nube: consistente (aunque la base esté
+        abierta), sin los nombres marcados como ocultos (y compactada, para que no
+        queden restos del texto borrado dentro del fichero) y comprimida."""
+        tmp = ruta_gz + ".tmp.db"
+        for x in (tmp, tmp + "-journal"):
+            if os.path.exists(x):
+                os.remove(x)
+        try:
+            dst = sqlite3.connect(tmp)
+            with self._lock:
+                self.con.backup(dst)
+            with dst:
+                dst.execute("UPDATE fichero SET nombre=? WHERE oculto=1", (NOMBRE_OCULTO,))
+                dst.execute("UPDATE bajada SET nombre=? WHERE oculto=1", (NOMBRE_OCULTO,))
+                for k, v in (("version_programa", version), ("actualizado", int(time.time()))):
+                    dst.execute("INSERT INTO meta (clave, valor) VALUES (?, ?) ON CONFLICT (clave) "
+                                "DO UPDATE SET valor=excluded.valor", (k, str(v)))
+            dst.execute("VACUUM")
+            dst.close()
+            with open(tmp, "rb") as f, gzip.open(ruta_gz, "wb", compresslevel=6) as g:
+                shutil.copyfileobj(f, g, 1 << 20)
+        finally:
+            for x in (tmp, tmp + "-journal"):
+                if os.path.exists(x):
+                    os.remove(x)
+        return ruta_gz
 
     # --- lectura para el informe ------------------------------------------
-    def datos(self, version=""):
-        limite = int(time.time()) - self.dias * 86400
+    def datos(self, version="", otros=(), multi=False, equipo=""):
+        """Datos del informe. 'otros' = bases de otros equipos (ya bajadas de la nube);
+        multi = hay estadísticas en la nube (el informe muestra GENERAL / LOCAL)."""
+        ahora = int(time.time())
         with self._lock:
-            c = self.con
-            q = lambda sql, a=(): [list(r) for r in c.execute(sql, a).fetchall()]  # noqa
-            d = {
-                "generado": int(time.time()),
-                "version": version,
-                "dias_detalle": self.dias,
-                "estado": q("SELECT carpeta, remota, ts_ultima, resultado_ultima, ts_ultima_ok FROM estado "
-                            "ORDER BY carpeta"),
-                "dia": q("SELECT fecha, carpeta, subido_bytes, subido_ficheros, borrado_bytes, borrado_ficheros "
-                         "FROM dia ORDER BY fecha"),
-                "cuenta": q("SELECT fecha, ts, usado, total FROM cuenta ORDER BY fecha"),
-                "ejecuciones": q("SELECT id, ts_inicio, ts_fin, carpeta, subido_bytes, subido_ficheros, "
-                                 "borrado_bytes, borrado_ficheros, enviado_bytes, ROUND(segundos_subida, 1), ROUND(pico_bps), "
-                                 "paralelas, pendientes, errores, resultado FROM ejecucion "
-                                 "WHERE ts_inicio >= ? ORDER BY ts_inicio", (limite,)),
-                "ficheros": q("SELECT ts, ejecucion_id, carpeta, nombre, accion, bytes, ficheros, ROUND(segundos, 1), "
-                              "ROUND(pico_bps), intentos, resultado FROM fichero WHERE ts >= ? ORDER BY ts", (limite,)),
-                "muestras": q("SELECT ts, ejecucion_id, bytes, ROUND(segundos, 1), activas FROM muestra "
-                              "WHERE ts >= ? ORDER BY ts", (limite,)),
-                "bajadas": q("SELECT ts, ejecucion_id, carpeta, nombre, bytes, ROUND(segundos, 1), resultado, detalle "
-                             "FROM bajada WHERE ts >= ? ORDER BY ts", (limite,)),
-            }
-        return d
+            propio = _seccion(self.con, self.dias)
+        equipos = [{"cod": self.meta("codigo", "local"), "nombre": equipo or self.meta("equipo", "") or "Este equipo",
+                    "version": version, "actualizado": ahora, "propio": True, "datos": propio}]
+        for ruta in otros:
+            try:
+                con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
+                try:
+                    m = dict(con.execute("SELECT clave, valor FROM meta").fetchall())
+                    equipos.append({"cod": m.get("codigo", os.path.basename(ruta)),
+                                    "nombre": m.get("equipo") or m.get("codigo", "?"),
+                                    "version": m.get("version_programa", ""),
+                                    "actualizado": int(m.get("actualizado") or 0), "propio": False,
+                                    "datos": _seccion(con, self.dias)})
+                finally:
+                    con.close()
+            except Exception as e:  # noqa
+                log.warning("No se pudieron leer las estadísticas de %s: %s", os.path.basename(ruta), e)
+        return {"generado": ahora, "version": version, "dias_detalle": self.dias, "multi": bool(multi),
+                "equipos": equipos}
 
-    def generar_html(self, ruta_html, version=""):
+    def generar_html(self, ruta_html, version="", otros=(), multi=False, equipo=""):
         """Escribe estadisticas.html con los datos dentro. Devuelve True si lo consigue."""
         try:
-            datos = json.dumps(self.datos(version), ensure_ascii=False, separators=(",", ":"))
+            datos = json.dumps(self.datos(version, otros, multi, equipo), ensure_ascii=False, separators=(",", ":"))
             # Que ningún nombre de fichero pueda cerrar el <script> del informe.
             datos = datos.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
             html = PLANTILLA.replace("/*__DATOS__*/null", datos, 1)
@@ -280,6 +354,50 @@ class Estadisticas:
         except Exception as e:  # noqa
             log.warning("No se pudo generar %s: %s", os.path.basename(ruta_html), e)
             return False
+
+
+def _seccion(c, dias):
+    """Los datos de una base (la propia o la de otro equipo) para el informe."""
+    limite = int(time.time()) - dias * 86400
+
+    def q(sql, a=()):
+        try:
+            return [list(r) for r in c.execute(sql, a).fetchall()]
+        except sqlite3.Error:          # base de una versión antigua sin esa tabla
+            return []
+    d = {
+        "estado": q("SELECT carpeta, remota, ts_ultima, resultado_ultima, ts_ultima_ok FROM estado "
+                    "ORDER BY carpeta"),
+        "dia": q("SELECT fecha, carpeta, subido_bytes, subido_ficheros, borrado_bytes, borrado_ficheros "
+                 "FROM dia ORDER BY fecha"),
+        "cuenta": q("SELECT fecha, ts, usado, total FROM cuenta ORDER BY fecha"),
+        "ejecuciones": q("SELECT id, ts_inicio, ts_fin, carpeta, subido_bytes, subido_ficheros, "
+                         "borrado_bytes, borrado_ficheros, enviado_bytes, ROUND(segundos_subida, 1), ROUND(pico_bps), "
+                         "paralelas, pendientes, errores, resultado FROM ejecucion "
+                         "WHERE ts_inicio >= ? ORDER BY ts_inicio", (limite,)),
+        "ficheros": q("SELECT ts, ejecucion_id, carpeta, nombre, accion, bytes, ficheros, ROUND(segundos, 1), "
+                      "ROUND(pico_bps), intentos, resultado FROM fichero WHERE ts >= ? ORDER BY ts", (limite,)),
+        "muestras": q("SELECT ts, ejecucion_id, bytes, ROUND(segundos, 1), activas FROM muestra "
+                      "WHERE ts >= ? ORDER BY ts", (limite,)),
+        "bajadas": q("SELECT ts, ejecucion_id, carpeta, nombre, bytes, ROUND(segundos, 1), resultado, detalle "
+                     "FROM bajada WHERE ts >= ? ORDER BY ts", (limite,)),
+    }
+    return d
+
+
+def base_valida(ruta, codigo=None):
+    """¿Es una base de estadísticas sana (y del equipo 'codigo')? Para lo bajado de la nube."""
+    try:
+        con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
+        try:
+            if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                return False
+            m = dict(con.execute("SELECT clave, valor FROM meta").fetchall())
+            return codigo is None or m.get("codigo") == codigo
+        finally:
+            con.close()
+    except Exception:  # noqa
+        return False
 
 
 class Ejecucion:
@@ -298,6 +416,7 @@ class Ejecucion:
         self.pico_bps = 0.0
         self.errores = 0
         self.subidos_ok = []          # (bytes, fileid, nombre) -> candidatos al test de bajada
+        self.oculto = False           # carpeta con nombres encriptados: sus nombres no se suben a la nube
         self._lock = threading.Lock()
         self.id = est._tx(lambda c: c.execute(
             "INSERT INTO ejecucion (ts_inicio, carpeta, remota, paralelas) VALUES (?, ?, ?, ?)",
@@ -308,9 +427,9 @@ class Ejecucion:
 
         def f(c):
             c.execute("INSERT INTO fichero (ts, ejecucion_id, carpeta, nombre, accion, bytes, ficheros, "
-                      "segundos, pico_bps, intentos, resultado) VALUES (?, ?, ?, ?, 'SUBIDA', ?, 1, ?, ?, ?, ?)",
+                      "segundos, pico_bps, intentos, resultado, oculto) VALUES (?, ?, ?, ?, 'SUBIDA', ?, 1, ?, ?, ?, ?, ?)",
                       (ts, self.id, self.carpeta, nombre, int(bytes_), float(segundos), float(pico_bps),
-                       int(intentos), resultado))
+                       int(intentos), resultado, 1 if self.oculto else 0))
             if resultado == "OK":
                 c.execute(_SUMA_DIA, (_fecha(ts), self.carpeta, int(bytes_), 1, 0, 0))
         self.est._tx(f)
@@ -326,8 +445,8 @@ class Ejecucion:
 
         def f(c):
             c.execute("INSERT INTO fichero (ts, ejecucion_id, carpeta, nombre, accion, bytes, ficheros, "
-                      "segundos, pico_bps, intentos, resultado) VALUES (?, ?, ?, ?, 'BORRADO', ?, ?, 0, 0, 1, 'OK')",
-                      (ts, self.id, self.carpeta, nombre, int(bytes_), int(ficheros)))
+                      "segundos, pico_bps, intentos, resultado, oculto) VALUES (?, ?, ?, ?, 'BORRADO', ?, ?, 0, 0, 1, 'OK', ?)",
+                      (ts, self.id, self.carpeta, nombre, int(bytes_), int(ficheros), 1 if self.oculto else 0))
             c.execute(_SUMA_DIA, (_fecha(ts), self.carpeta, 0, 0, int(bytes_), int(ficheros)))
         self.est._tx(f)
         with self._lock:
@@ -350,6 +469,8 @@ class Ejecucion:
         errores = self.errores if errores is None else errores
         hizo_algo = (self.subido_ficheros or self.borrado_ficheros or self.enviado_bytes
                      or errores or pendientes or resultado not in RESULTADOS_OK)
+        if hizo_algo:
+            self.est.hubo_cambios = True
 
         def f(c):
             if hizo_algo:
@@ -429,6 +550,7 @@ PLANTILLA = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Estadísticas · sync_pcloud</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZmZDgiLz48cGF0aCBkPSJNMTcuNSA0NGgzMGExMC41IDEwLjUgMCAwIDAgMS42LTIwLjlBMTUgMTUgMCAwIDAgMjAuMyAxOS42IDEyLjMgMTIuMyAwIDAgMCAxNy41IDQ0eiIgZmlsbD0iI2ZmZiIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTIgLTEpIi8+PGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMmY2ZmQ4IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxwYXRoIGQ9Ik0zNS42IDI1LjZjLTEuNC0xLjYtMy40LTIuNC01LjgtMi40LTMuMiAwLTUuNSAxLjYtNS41IDQuMSAwIDIuNiAyLjMgMy40IDUuNyA0LjMgMy43IDEgNi4zIDIgNi4zIDUuMSAwIDIuOC0yLjYgNC41LTYgNC41LTIuOCAwLTUuMS0xLTYuNi0yLjgiIHN0cm9rZS13aWR0aD0iNSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMy40IDEyLjkpIHNjYWxlKDAuNjIpIi8+PHBhdGggZD0iTTMwLjYgMzkuNFYyNy4yaDMuNGEzLjggMy44IDAgMCAxIDAgNy42aC0zLjQiIHN0cm9rZS13aWR0aD0iMy4xIi8+PC9nPjxjaXJjbGUgY3g9IjQ3IiBjeT0iNDciIHI9IjEyIiBmaWxsPSIjMTZhMzdiIiBzdHJva2U9IiMyZjZmZDgiIHN0cm9rZS13aWR0aD0iMyIvPjxnIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTQxLjggNDUuNmE1LjYgNS42IDAgMCAxIDkuNi0yLjQiLz48cGF0aCBkPSJNNTIgNDAuNHYzLjRoLTMuNCIvPjxwYXRoIGQ9Ik01Mi4yIDQ4LjRhNS42IDUuNiAwIDAgMS05LjYgMi40Ii8+PHBhdGggZD0iTTQyIDUzLjZ2LTMuNGgzLjQiLz48L2c+PC9zdmc+">
 <style>
 :root{
   --bg:#f4f6f9; --panel:#ffffff; --texto:#1c2430; --suave:#5d6b7e; --borde:#dde3ea; --rejilla:#e9edf2;
@@ -531,6 +653,10 @@ tbody tr:hover{background:color-mix(in srgb,var(--acento) 6%,transparent)}
 .etq.gris{color:var(--suave);border-color:var(--borde)}
 .etq.info{color:var(--info);border-color:color-mix(in srgb,var(--info) 40%,transparent)}
 .mas{margin-top:8px}
+.vistas{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.vistas .segmentado button{font-weight:650;letter-spacing:.03em;padding:7px 16px;min-height:36px}
+.vistas .peq{color:var(--suave);font-size:12px}
+.eq-punto{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:baseline}
 footer{color:var(--suave);font-size:12px;padding:18px 0 28px;line-height:1.6}
 .sin-datos{background:var(--panel);border:1px solid var(--borde);border-radius:var(--radio);padding:24px;margin-top:20px}
 @media (max-width:640px){
@@ -547,6 +673,11 @@ footer{color:var(--suave);font-size:12px;padding:18px 0 28px;line-height:1.6}
     <div>
       <h1>Estadísticas · sync_pcloud</h1>
       <div class="sub" id="generado"></div>
+    </div>
+    <div class="vistas" id="vistas" hidden>
+      <span class="segmentado" id="f-vista" role="group" aria-label="Qué equipos ver">
+        <button type="button" data-v="general" title="Todos los equipos sumados">GENERAL</button><button type="button" data-v="local" id="b-local" title="Solo este equipo">LOCAL</button>
+      </span>
     </div>
     <button class="boton primario" id="exportar" type="button" title="Descarga un .xlsx con lo que estás viendo">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
@@ -723,21 +854,51 @@ function guardarVista() {
 /* ======================== datos ======================== */
 const AHORA = Date.now() / 1000;
 const datos = (D && typeof D === "object") ? D : null;
-let EJ = [], FI = [], MU = [], BA = [], DI = [], CU = [], ES = [], CARPETAS = [];
-if (datos) {
-  EJ = datos.ejecuciones.map(r => ({id: r[0], ts: r[1], fin: r[2], carpeta: r[3], sub: r[4], subN: r[5], bor: r[6], borN: r[7],
-    env: r[8], seg: r[9], pico: r[10], par: r[11], pend: r[12], err: r[13], res: r[14] || (r[2] ? "–" : "EN_CURSO")}));
-  FI = datos.ficheros.map(r => ({ts: r[0], ej: r[1], carpeta: r[2], nombre: r[3], accion: r[4], bytes: r[5], n: r[6], seg: r[7], pico: r[8], int: r[9], res: r[10]}));
-  MU = datos.muestras.map(r => ({ts: r[0], ej: r[1], bytes: r[2], seg: r[3], act: r[4]}));
-  BA = datos.bajadas.map(r => ({ts: r[0], ej: r[1], carpeta: r[2], nombre: r[3], bytes: r[4], seg: r[5], res: r[6], det: r[7]}));
-  DI = datos.dia.map(r => ({fecha: r[0], carpeta: r[1], sub: r[2], subN: r[3], bor: r[4], borN: r[5]}));
-  CU = datos.cuenta.map(r => ({fecha: r[0], ts: r[1], usado: r[2], total: r[3]}));
-  ES = datos.estado.map(r => ({carpeta: r[0], remota: r[1], ts: r[2], res: r[3], tsOk: r[4]}));
+// Un equipo (solo local) o varios (estadísticas en la nube). Informes antiguos: un solo bloque de datos.
+const EQUIPOS = !datos ? [] : (datos.equipos || [{cod: "local", nombre: "", propio: true, version: datos.version, actualizado: datos.generado, datos}]);
+(() => { const vistos = {}; EQUIPOS.forEach(e => { const b = e.nombre || "Este equipo"; vistos[b] = (vistos[b] || 0) + 1; e.nom = vistos[b] > 1 ? `${b} (${vistos[b]})` : b; }); })();
+const PROPIO = EQUIPOS.find(e => e.propio) || EQUIPOS[0];
+const MULTI = !!(datos && datos.multi);
+const VARIOS = MULTI && EQUIPOS.length > 1;
+const COLORES_EQ = ["#2f7ed8", "#f28e2b", "#16a37b", "#8b5cf6", "#d64545", "#17becf", "#9c6b4e", "#e377c2"];
+const colorEq = i => COLORES_EQ[i % COLORES_EQ.length];
+let vista = "general";                 // al abrir, siempre GENERAL
+let EQV = [], EJ = [], FI = [], MU = [], BA = [], DI = [], CU = [], ES = [], CARPETAS = [];
+let EJ_POR_ID = new Map();
+const porEquipo = () => EQV.length > 1;
+function cargarVista() {
+  EQV = (vista === "local" || !VARIOS) ? [PROPIO] : EQUIPOS.slice();
+  const pref = EQV.length > 1;
+  EJ = []; FI = []; MU = []; BA = []; DI = []; ES = [];
+  const cuenta = new Map();
+  EQV.forEach(eq => {
+    const d = eq.datos, k = eq.cod + ":", eqi = EQUIPOS.indexOf(eq), P = c => pref ? `${eq.nom} · ${c}` : c;
+    const b = c => ({carpeta: P(c), carpetaSola: c, eq: eq.nom, eqi});
+    d.ejecuciones.forEach(r => EJ.push(Object.assign(b(r[3]), {id: k + r[0], ts: r[1], fin: r[2], sub: r[4], subN: r[5], bor: r[6], borN: r[7],
+      env: r[8], seg: r[9], pico: r[10], par: r[11], pend: r[12], err: r[13], res: r[14] || (r[2] ? "–" : "EN_CURSO")})));
+    d.ficheros.forEach(r => FI.push(Object.assign(b(r[2]), {ts: r[0], ej: k + r[1], nombre: r[3], accion: r[4], bytes: r[5], n: r[6], seg: r[7], pico: r[8], int: r[9], res: r[10]})));
+    d.muestras.forEach(r => MU.push({ts: r[0], ej: k + r[1], bytes: r[2], seg: r[3], act: r[4], eqi}));
+    d.bajadas.forEach(r => BA.push(Object.assign(b(r[2]), {ts: r[0], ej: k + r[1], nombre: r[3], bytes: r[4], seg: r[5], res: r[6], det: r[7]})));
+    d.dia.forEach(r => DI.push(Object.assign(b(r[1]), {fecha: r[0], sub: r[2], subN: r[3], bor: r[4], borN: r[5]})));
+    d.estado.forEach(r => ES.push(Object.assign(b(r[0]), {remota: r[1], ts: r[2], res: r[3], tsOk: r[4]})));
+    // Es la misma cuenta para todos: una sola lectura por día (la más reciente).
+    d.cuenta.forEach(r => { const a = cuenta.get(r[0]); if (!a || r[1] > a.ts) cuenta.set(r[0], {fecha: r[0], ts: r[1], usado: r[2], total: r[3]}); });
+  });
+  const porTs = (a, b) => a.ts - b.ts;
+  EJ.sort(porTs); FI.sort(porTs); MU.sort(porTs); BA.sort(porTs);
+  DI.sort((a, b) => a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : 0);
+  ES.sort((a, b) => a.carpeta.localeCompare(b.carpeta, "es"));
+  CU = [...cuenta.values()].sort(porTs);
+  EJ_POR_ID = new Map(EJ.map(e => [e.id, e]));
   const cs = new Set();
   [ES, DI, EJ].forEach(a => a.forEach(x => x.carpeta && cs.add(x.carpeta)));
   CARPETAS = [...cs].sort((a, b) => a.localeCompare(b, "es"));
 }
-const EJ_POR_ID = new Map(EJ.map(e => [e.id, e]));
+function cmpVersion(a, b) {
+  const pa = String(a || "0").split(".").map(Number), pb = String(b || "0").split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
 const deCarpeta = c => !estado.carpeta || c === estado.carpeta;
 
 function rango() {
@@ -1053,6 +1214,10 @@ function renderAvisos() {
   });
   const ultB = BA.filter(b => deCarpeta(b.carpeta)).slice(-1)[0];
   if (ultB && ultB.res !== "OK") av.push(["amarillo", `El último test de bajada (${fmtFechaHora(ultB.ts)}) falló: ${esc(ultB.det || "sin detalle")}.`]);
+  if (porEquipo()) EQV.filter(eq => !eq.propio).forEach(eq => {
+    if (AHORA - eq.actualizado > 12 * 3600) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> no actualiza sus estadísticas desde ${eq.actualizado ? fmtHace(eq.actualizado) + " (" + fmtFechaHora(eq.actualizado) + ")" : "hace mucho"}. ¿Está apagado o ha dejado de sincronizar?`]);
+    if (cmpVersion(eq.version, PROPIO.version) < 0) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> usa sync_pcloud ${esc(eq.version || "antiguo")} y este ${esc(PROPIO.version)}: conviene actualizarlo.`]);
+  });
   const c = CU[CU.length - 1];
   if (c && c.total > 0 && c.usado / c.total >= 0.9) av.push([c.usado / c.total >= 0.97 ? "mal" : "amarillo", `La cuenta está al ${nf0.format(100 * c.usado / c.total)} % (${fmtBytes(c.usado)} de ${fmtBytes(c.total)}).`]);
   $("#avisos").innerHTML = av.map(a => `<div class="aviso ${a[0]}"><span>${a[0] === "mal" ? "⛔" : "⚠️"}</span><span>${a[1]}</span></div>`).join("");
@@ -1092,14 +1257,28 @@ function renderTarjetas() {
      <div><span class="peq">Este año</span><b>${fmtBytes(sa.bor)}</b><span class="peq">${sa.borN} fich.</span></div></div></div>`);
   // Velocidad de subida, últimos 30 días
   const e30 = EJ.filter(e => deCarpeta(e.carpeta) && e.ts >= AHORA - 30 * 86400 && e.seg > 0);
-  const env = e30.reduce((a, e) => a + e.env, 0), seg = e30.reduce((a, e) => a + e.seg, 0), pico = Math.max(0, ...e30.map(e => e.pico));
-  t.push(`<div class="tarjeta"><h3>Subida · últimos 30 días</h3><div class="grande">${fmtVel(seg ? env / seg : 0)}</div>
-     <div class="peq">media de ${e30.length} ejecución(es) con subidas · pico ${fmtVel(pico)}</div></div>`);
-  // Última bajada
-  const bs = BA.filter(b => deCarpeta(b.carpeta)), ub = bs[bs.length - 1], buenas = bs.filter(b => b.res === "OK" && b.ts >= AHORA - 30 * 86400);
-  const medB = buenas.length ? buenas.reduce((a, b) => a + b.bytes, 0) / buenas.reduce((a, b) => a + b.seg, 0) : 0;
-  t.push(`<div class="tarjeta"><h3>Último test de bajada</h3><div class="grande">${ub ? (ub.res === "OK" ? fmtVel(ub.seg ? ub.bytes / ub.seg : 0) : '<span class="estado-mal">Falló</span>') : "–"}</div>
-     <div class="peq">${ub ? fmtFechaHora(ub.ts) + " · " + fmtBytes(ub.bytes) + " en " + fmtDur(ub.seg) : "Se hace al terminar una ejecución que haya subido algo."}${buenas.length ? "<br>Media 30 días: " + fmtVel(medB) : ""}</div></div>`);
+  const bs = BA.filter(b => deCarpeta(b.carpeta));
+  if (porEquipo()) {
+    // Cada equipo tiene su conexión: no tiene sentido mezclar sus velocidades.
+    const filas = (fn) => EQV.map(eq => { const i = EQUIPOS.indexOf(eq); return `<div><span class="nom"><i class="eq-punto" style="background:${colorEq(i)}"></i>${esc(eq.nom)}</span><span>${fn(i)}</span></div>`; }).join("");
+    t.push(`<div class="tarjeta"><h3>Subida · últimos 30 días</h3><div class="lista-carpetas">${filas(i => {
+      const es = e30.filter(e => e.eqi === i), env = es.reduce((a, e) => a + e.env, 0), seg = es.reduce((a, e) => a + e.seg, 0);
+      return es.length ? `${fmtVel(seg ? env / seg : 0)} · pico ${fmtVel(Math.max(0, ...es.map(e => e.pico)))}` : "sin subidas";
+    })}</div><div class="peq">media de cada equipo (su propia conexión)</div></div>`);
+    t.push(`<div class="tarjeta"><h3>Último test de bajada</h3><div class="lista-carpetas">${filas(i => {
+      const u = bs.filter(b => b.eqi === i).slice(-1)[0];
+      return !u ? "–" : u.res === "OK" ? `${fmtVel(u.seg ? u.bytes / u.seg : 0)} · ${fmtHace(u.ts)}` : `<span class="estado-mal">Falló · ${fmtHace(u.ts)}</span>`;
+    })}</div></div>`);
+  } else {
+    const env = e30.reduce((a, e) => a + e.env, 0), seg = e30.reduce((a, e) => a + e.seg, 0), pico = Math.max(0, ...e30.map(e => e.pico));
+    t.push(`<div class="tarjeta"><h3>Subida · últimos 30 días</h3><div class="grande">${fmtVel(seg ? env / seg : 0)}</div>
+       <div class="peq">media de ${e30.length} ejecución(es) con subidas · pico ${fmtVel(pico)}</div></div>`);
+    // Última bajada
+    const ub = bs[bs.length - 1], buenas = bs.filter(b => b.res === "OK" && b.ts >= AHORA - 30 * 86400);
+    const medB = buenas.length ? buenas.reduce((a, b) => a + b.bytes, 0) / buenas.reduce((a, b) => a + b.seg, 0) : 0;
+    t.push(`<div class="tarjeta"><h3>Último test de bajada</h3><div class="grande">${ub ? (ub.res === "OK" ? fmtVel(ub.seg ? ub.bytes / ub.seg : 0) : '<span class="estado-mal">Falló</span>') : "–"}</div>
+       <div class="peq">${ub ? fmtFechaHora(ub.ts) + " · " + fmtBytes(ub.bytes) + " en " + fmtDur(ub.seg) : "Se hace al terminar una ejecución que haya subido algo."}${buenas.length ? "<br>Media 30 días: " + fmtVel(medB) : ""}</div></div>`);
+  }
   $("#tarjetas").innerHTML = t.join("");
 }
 
@@ -1135,17 +1314,22 @@ function renderGraficas() {
     vacio: "Sin datos de espacio en este periodo"});
   // Velocidades por ejecución
   const ejs = ejecucionesFiltradas(r).filter(e => e.seg >= 5 && e.env > 0), bas = bajadasFiltradas(r).filter(b => b.res === "OK" && b.seg > 0);
-  const series = [];
-  if (estado.series.media) series.push({nombre: "Subida media", color: css("--c-sub"), puntos: true, pts: ejs.map(e => [e.ts, velVal(velMedia(e)), e])});
-  if (estado.series.pico) series.push({nombre: "Pico de subida (mejor minuto)", color: css("--c-pico"), puntos: true, dash: "4 3", pts: ejs.filter(e => e.pico > 0).map(e => [e.ts, velVal(e.pico), e])});
-  if (estado.series.bajada) series.push({nombre: "Bajada (test) · eje derecho", color: css("--c-baj"), puntos: true, eje: "d", pts: bas.map(b => [b.ts, velVal(b.bytes / b.seg), b])});
+  const series = [], pe = porEquipo();
+  (pe ? EQV.map(eq => EQUIPOS.indexOf(eq)) : [null]).forEach(i => {
+    const ej = i == null ? ejs : ejs.filter(e => e.eqi === i), ba = i == null ? bas : bas.filter(b => b.eqi === i);
+    const suf = i == null ? "" : " · " + EQUIPOS[i].nom, col = v => i == null ? css(v) : colorEq(i);
+    if (estado.series.media) series.push({nombre: "Subida media" + suf, color: col("--c-sub"), puntos: true, pts: ej.map(e => [e.ts, velVal(velMedia(e)), e])});
+    if (estado.series.pico) series.push({nombre: (pe ? "Pico" : "Pico de subida (mejor minuto)") + suf, color: col("--c-pico"), puntos: true, dash: "4 3", pts: ej.filter(e => e.pico > 0).map(e => [e.ts, velVal(e.pico), e])});
+    if (estado.series.bajada) series.push({nombre: "Bajada (test)" + suf + " · eje derecho", color: col("--c-baj"), puntos: true, eje: "d", dash: pe ? "1 3" : "", pts: ba.map(b => [b.ts, velVal(b.bytes / b.seg), b])});
+  });
   if (!series.some(s => s.eje !== "d")) series.forEach(s => { delete s.eje; s.nombre = s.nombre.replace(" · eje derecho", ""); });
   const hayIzq = series.some(s => s.eje !== "d"), hayDer = series.some(s => s.eje === "d");
-  $("#ley-vel").innerHTML = series.map(s => `<span><i class="punto" style="background:${s.color}"></i>${esc(s.nombre)}</span>`).join("") || "<span>Elige qué series ver en los filtros de arriba.</span>";
+  $("#ley-vel").innerHTML = !series.length ? "<span>Elige qué series ver en los filtros de arriba.</span>" :
+    series.filter(s => s.pts.length || !pe).map(s => `<span><i class="punto" style="background:${s.color}"></i>${esc(s.nombre)}</span>`).join("");
   $("#peq-vel").textContent = `${velUni()} · ${textoPeriodo()}`;
   graficaTiempo($("#g-vel"), {titulo: "Velocidades por ejecución", t0: estado.periodo === "todo" ? null : r[0], t1: Math.min(r[1], AHORA), series, alto: 290,
     tituloIzq: hayIzq && hayDer ? `Subida (${velUni()})` : "", tituloDer: hayIzq && hayDer ? `Bajada (${velUni()})` : "",
-    colorIzq: hayIzq && hayDer ? css("--c-sub") : "", colorDer: hayIzq && hayDer ? css("--c-baj") : "",
+    colorIzq: hayIzq && hayDer && !pe ? css("--c-sub") : "", colorDer: hayIzq && hayDer && !pe ? css("--c-baj") : "",
     tip: (s, p) => {
       const x = p[2];
       if (x.det !== undefined) return `<b>Bajada · ${fmtFechaHora(x.ts)}</b><div>${esc(x.carpeta || "")}</div>` + filaTip(s.color, "Velocidad", fmtVel(x.bytes / x.seg)) + `<div>${fmtBytes(x.bytes)} en ${fmtDur(x.seg)}</div><div class="peq" style="max-width:340px;white-space:normal">${esc(x.nombre || "")}</div>`;
@@ -1155,19 +1339,27 @@ function renderGraficas() {
     fmtEje: fmtNumEje, vacio: series.length ? "Sin subidas ni tests de bajada en este periodo" : "Ninguna serie seleccionada"});
   renderMinuto();
   // Perfiles por hora y día de la semana
-  const mus = muestrasFiltradas(r), hB = new Array(24).fill(0), hS = new Array(24).fill(0), wB = new Array(7).fill(0), wS = new Array(7).fill(0);
-  mus.forEach(mu => {
-    if (!(mu.seg > 0)) return;
-    const d = new Date((mu.ts - mu.seg / 2) * 1000), h = d.getHours(), w = (d.getDay() + 6) % 7;
-    hB[h] += mu.bytes; hS[h] += mu.seg; wB[w] += mu.bytes; wS[w] += mu.seg;
+  const mus = muestrasFiltradas(r), grupos = pe ? EQV.map(eq => EQUIPOS.indexOf(eq)) : [null];
+  const perfil = grupos.map(i => {
+    const hB = new Array(24).fill(0), hS = new Array(24).fill(0), wB = new Array(7).fill(0), wS = new Array(7).fill(0);
+    mus.forEach(mu => {
+      if (!(mu.seg > 0) || (i != null && mu.eqi !== i)) return;
+      const d = new Date((mu.ts - mu.seg / 2) * 1000), h = d.getHours(), w = (d.getDay() + 6) % 7;
+      hB[h] += mu.bytes; hS[h] += mu.seg; wB[w] += mu.bytes; wS[w] += mu.seg;
+    });
+    return {i, hB, hS, wB, wS};
   });
   const escV = m => { const e = escalaBonita(m, 4); return {max: e.max, paso: e.paso, fmt: fmtNumEje}; };
+  const fmtV = v => v ? (v < 10 ? nf2 : nf1).format(v) + " " + velUni() : "sin datos";
+  const serieP = (B, S) => perfil.map(p => ({nombre: p.i == null ? "Subida media" : EQUIPOS[p.i].nom, color: p.i == null ? cSub : colorEq(p.i),
+    vals: p[B].map((b, k) => p[S][k] ? velVal(b / p[S][k]) : 0), fmt: fmtV}));
+  const medido = (S, k) => fmtDur(perfil.reduce((a, p) => a + p[S][k], 0));
   graficaCategorias($("#g-hora"), {titulo: "Velocidad según la hora", cats: [...Array(24).keys()].map(h => p2(h) + "h"), tips: [...Array(24).keys()].map(h => `${p2(h)}:00 – ${p2(h)}:59`), anchoEtq: 30,
-    escala: escV, series: [{nombre: "Subida media", color: cSub, vals: hB.map((b, i) => hS[i] ? velVal(b / hS[i]) : 0), fmt: v => v ? (v < 10 ? nf2 : nf1).format(v) + " " + velUni() : "sin datos"}],
-    extraTip: i => `<div class="peq" style="color:var(--suave)">${fmtDur(hS[i])} de subida medidos</div>`, vacio: "Sin muestras de velocidad en este periodo"});
+    escala: escV, series: serieP("hB", "hS"),
+    extraTip: k => `<div class="peq" style="color:var(--suave)">${medido("hS", k)} de subida medidos</div>`, vacio: "Sin muestras de velocidad en este periodo"});
   graficaCategorias($("#g-semana"), {titulo: "Velocidad según el día", cats: DIAS_SEM, tips: ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"], anchoEtq: 30,
-    escala: escV, series: [{nombre: "Subida media", color: cSub, vals: wB.map((b, i) => wS[i] ? velVal(b / wS[i]) : 0), fmt: v => v ? (v < 10 ? nf2 : nf1).format(v) + " " + velUni() : "sin datos"}],
-    extraTip: i => `<div class="peq" style="color:var(--suave)">${fmtDur(wS[i])} de subida medidos</div>`, vacio: "Sin muestras de velocidad en este periodo"});
+    escala: escV, series: serieP("wB", "wS"),
+    extraTip: k => `<div class="peq" style="color:var(--suave)">${medido("wS", k)} de subida medidos</div>`, vacio: "Sin muestras de velocidad en este periodo"});
 }
 function escalaBytesT(max) { const e = escalaBytes(max); escalaBytesT.ultimo = e; return e; }
 escalaBytesT.ultimo = escalaBytes(1);
@@ -1182,7 +1374,7 @@ function opcionesEjecucion() {
   return sel.value;
 }
 function renderMinuto() {
-  const id = opcionesEjecucion(), e = EJ_POR_ID.get(Number(id));
+  const id = opcionesEjecucion(), e = EJ_POR_ID.get(id);
   const mus = MU.filter(m => String(m.ej) === String(id) && m.seg > 0);
   const media = e && e.seg > 0 ? velVal(e.env / e.seg) : 0;
   graficaTiempo($("#g-minuto"), {titulo: "Minuto a minuto", alto: 240,
@@ -1343,6 +1535,7 @@ function exportarExcel() {
   const hojas = [];
   hojas.push(["Filtros", [["Dato", "t"], ["Valor", "t"]], [
     ["Generado", fmtFechaHora(datos.generado)], ["Exportado", fmtFechaHora(Date.now() / 1000)],
+    ["Vista", textoVista()],
     ["Carpeta", estado.carpeta || "Todas"], ["Periodo (velocidades, espacio y tablas)", textoPeriodo()],
     ["Búsqueda en tablas", estado.buscar || "(ninguna)"], ["Unidad de velocidad", U],
     ["Nota", "Volúmenes en GB (1 GB = 1024³ bytes). 'Días' son siempre los últimos 30; 'Meses' y 'Años', todo el historial."]], [40, 70]]);
@@ -1357,16 +1550,20 @@ function exportarExcel() {
     sa.claves.map((k, i) => [k, gb(sa.vals[i].sub), sa.vals[i].subN, gb(sa.vals[i].bor), sa.vals[i].borN])]);
   hojas.push(["Cuenta", [["Fecha", "fh"], ["Usado (GB)", "n"], ["Capacidad (GB)", "n"], ["Usado (%)", "n"]],
     CU.filter(c => enRango(c.ts, r)).map(c => [serialExcel(c.ts), gb(c.usado), gb(c.total), c.total ? +(100 * c.usado / c.total).toFixed(2) : null])]);
-  const T = tab => filasTabla(tab);
-  hojas.push(["Ejecuciones", [["Inicio", "fh"], ["Fin", "fh"], ["Carpeta", "t"], ["Subido (GB)", "n"], ["Ficheros subidos", "i"], ["Borrado (GB)", "n"], ["Ficheros borrados", "i"],
+  const T = tab => filasTabla(tab), pe = porEquipo();
+  // Con varios equipos, una columna "Equipo" delante y la carpeta sola.
+  const EQ = (cab, filas, anchos, conEq) => pe ? [[["Equipo", "t"], ...cab], filas.map((f, i) => [conEq[i].eq, ...f]), anchos ? [16, ...anchos] : null] : [cab, filas, anchos];
+  const cp = x => pe ? x.carpetaSola : x.carpeta;
+  const hojaEq = (nombre, cab, datosT, fila, anchos) => { const [c, f, a] = EQ(cab, datosT.map(fila), anchos, datosT); hojas.push(a ? [nombre, c, f, a] : [nombre, c, f]); };
+  hojaEq("Ejecuciones", [["Inicio", "fh"], ["Fin", "fh"], ["Carpeta", "t"], ["Subido (GB)", "n"], ["Ficheros subidos", "i"], ["Borrado (GB)", "n"], ["Ficheros borrados", "i"],
     ["Enviado con reintentos (GB)", "n"], ["Tiempo subiendo (min)", "n"], [`Media (${U})`, "n"], [`Pico (${U})`, "n"], ["Paralelas", "i"], ["Pendientes", "i"], ["Errores", "i"], ["Resultado", "t"]],
-    T("ejecuciones").map(e => [serialExcel(e.ts), e.fin ? serialExcel(e.fin) : null, e.carpeta, gb(e.sub), e.subN, gb(e.bor), e.borN, gb(e.env), +(e.seg / 60).toFixed(2), vv(velMedia(e)), vv(e.pico), e.par, e.pend, e.err, resTxt(e.res)])]);
-  hojas.push(["Subidos", [["Fecha", "fh"], ["Carpeta", "t"], ["Fichero", "t"], ["Tamaño (GB)", "n"], ["Duración (min)", "n"], [`Media (${U})`, "n"], [`Pico (${U})`, "n"], ["Intentos", "i"], ["Resultado", "t"]],
-    T("subidos").map(f => [serialExcel(f.ts), f.carpeta, f.nombre, gb(f.bytes), +(f.seg / 60).toFixed(2), vv(f.vel), vv(f.pico), f.int, resTxt(f.res)]), [17, 14, 60]]);
-  hojas.push(["Borrados", [["Fecha", "fh"], ["Carpeta", "t"], ["Borrado de la nube", "t"], ["Tamaño (GB)", "n"], ["Ficheros", "i"]],
-    T("borrados").map(f => [serialExcel(f.ts), f.carpeta, f.nombre, gb(f.bytes), f.n]), [17, 14, 60]]);
-  hojas.push(["Bajadas", [["Fecha", "fh"], ["Carpeta", "t"], ["Fichero", "t"], ["Bajado (GB)", "n"], ["Duración (s)", "n"], [`Velocidad (${U})`, "n"], ["Resultado", "t"], ["Detalle", "t"]],
-    T("bajadas").map(b => [serialExcel(b.ts), b.carpeta, b.nombre, gb(b.bytes), +(+b.seg).toFixed(1), vv(b.vel), resTxt(b.res), b.det]), [17, 14, 60]]);
+    T("ejecuciones"), e => [serialExcel(e.ts), e.fin ? serialExcel(e.fin) : null, cp(e), gb(e.sub), e.subN, gb(e.bor), e.borN, gb(e.env), +(e.seg / 60).toFixed(2), vv(velMedia(e)), vv(e.pico), e.par, e.pend, e.err, resTxt(e.res)]);
+  hojaEq("Subidos", [["Fecha", "fh"], ["Carpeta", "t"], ["Fichero", "t"], ["Tamaño (GB)", "n"], ["Duración (min)", "n"], [`Media (${U})`, "n"], [`Pico (${U})`, "n"], ["Intentos", "i"], ["Resultado", "t"]],
+    T("subidos"), f => [serialExcel(f.ts), cp(f), f.nombre, gb(f.bytes), +(f.seg / 60).toFixed(2), vv(f.vel), vv(f.pico), f.int, resTxt(f.res)], [17, 14, 60]);
+  hojaEq("Borrados", [["Fecha", "fh"], ["Carpeta", "t"], ["Borrado de la nube", "t"], ["Tamaño (GB)", "n"], ["Ficheros", "i"]],
+    T("borrados"), f => [serialExcel(f.ts), cp(f), f.nombre, gb(f.bytes), f.n], [17, 14, 60]);
+  hojaEq("Bajadas", [["Fecha", "fh"], ["Carpeta", "t"], ["Fichero", "t"], ["Bajado (GB)", "n"], ["Duración (s)", "n"], [`Velocidad (${U})`, "n"], ["Resultado", "t"], ["Detalle", "t"]],
+    T("bajadas"), b => [serialExcel(b.ts), cp(b), b.nombre, gb(b.bytes), +(+b.seg).toFixed(1), vv(b.vel), resTxt(b.res), b.det], [17, 14, 60]);
 
   const ct = [`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`];
   let wb = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`;
@@ -1388,15 +1585,30 @@ function exportarExcel() {
     ["xl/workbook.xml", wb], ["xl/_rels/workbook.xml.rels", rels], ["xl/styles.xml", ESTILOS], ...ficheros]);
   const a = document.createElement("a"), hoy = new Date();
   a.href = URL.createObjectURL(blob);
-  a.download = `estadisticas_sync_pcloud_${isoDia(hoy)}_${p2(hoy.getHours())}${p2(hoy.getMinutes())}.xlsx`;
+  a.download = `estadisticas_sync_pcloud_${VARIOS ? vista + "_" : ""}${isoDia(hoy)}_${p2(hoy.getHours())}${p2(hoy.getMinutes())}.xlsx`;
   document.body.appendChild(a); a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
 
 /* ======================== montaje ======================== */
+function textoVista() {
+  if (!VARIOS) return PROPIO && PROPIO.nom && MULTI ? `este equipo (${PROPIO.nom})` : "este equipo";
+  return vista === "local" ? `LOCAL: solo ${PROPIO.nom}` : `GENERAL: ${EQUIPOS.length} equipos (${EQUIPOS.map(e => e.nom).join(", ")})`;
+}
+function pintarCarpetas() {
+  const selC = $("#f-carpeta");
+  selC.innerHTML = `<option value="">Todas</option>` + CARPETAS.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+  if (!CARPETAS.includes(estado.carpeta)) estado.carpeta = "";
+  selC.value = estado.carpeta;
+}
+function pintarVista() {
+  document.querySelectorAll("#f-vista button").forEach(b => b.classList.toggle("on", b.dataset.v === vista));
+  $("#generado").innerHTML = `Actualizado el ${fmtFechaHora(datos.generado)} · sync_pcloud ${esc(datos.version || "")} · detalle de los últimos ${datos.dias_detalle} días` +
+    (MULTI ? `<br>${VARIOS ? "Vista " + esc(textoVista()) : "Estadísticas en la nube activadas: de momento solo hay datos de este equipo (" + esc(PROPIO.nom) + ")."}` : "");
+}
 function renderTodo() {
   renderAvisos(); renderTarjetas(); renderGraficas(); renderTabla();
-  $("#nota-filtros").textContent = `Mostrando: ${estado.carpeta || "todas las carpetas"} · ${textoPeriodo()}. ` +
+  $("#nota-filtros").textContent = `Mostrando: ${VARIOS ? textoVista().split(":")[0] + " · " : ""}${estado.carpeta || "todas las carpetas"} · ${textoPeriodo()}. ` +
     "Los volúmenes por día, mes y año tienen su propio periodo (30 días / todo); el resto sigue el periodo elegido.";
 }
 function iniciar() {
@@ -1405,14 +1617,23 @@ function iniciar() {
     $("#exportar").hidden = true; document.querySelector(".filtros").hidden = true;
     return;
   }
-  $("#generado").textContent = `Actualizado el ${fmtFechaHora(datos.generado)} · sync_pcloud ${datos.version || ""} · detalle de los últimos ${datos.dias_detalle} días`;
-  $("#pie").innerHTML = `Volúmenes en unidades de 1024 (como Windows): 1 GB = 1024³ bytes. Velocidades en MB/s (1024² bytes/s) o Mbps (millones de bits/s, como tu contrato de fibra).<br>
+  cargarVista();
+  pintarVista();
+  $("#pie").innerHTML = (MULTI ? `<b>GENERAL</b> suma todos los equipos que suben sus estadísticas a pCloud; <b>LOCAL</b> es solo este equipo. Las velocidades no se mezclan: cada equipo tiene su línea, porque cada uno tiene su conexión. El espacio de la cuenta es el mismo para todos.
+    En las carpetas con los nombres encriptados, los demás equipos ven «${esc("(nombre oculto)")}» en vez del nombre de cada fichero.<br>` : "") + `Volúmenes en unidades de 1024 (como Windows): 1 GB = 1024³ bytes. Velocidades en MB/s (1024² bytes/s) o Mbps (millones de bits/s, como tu contrato de fibra).<br>
     «Pico» = el mejor minuto. La velocidad de subida es la que quedaba libre en tu línea: si a la vez hay otros envíos, baja aunque pCloud no tenga la culpa.<br>
     El detalle (ficheros, ejecuciones, minutos y bajadas) se guarda ${datos.dias_detalle} días; los totales por día, mes y año, siempre.`;
   const selC = $("#f-carpeta");
-  selC.innerHTML = `<option value="">Todas</option>` + CARPETAS.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
-  if (!CARPETAS.includes(estado.carpeta)) estado.carpeta = "";
-  selC.value = estado.carpeta;
+  pintarCarpetas();
+  if (VARIOS) {
+    $("#vistas").hidden = false;
+    $("#b-local").textContent = `LOCAL · ${PROPIO.nom}`;
+    $("#f-vista").addEventListener("click", ev => {
+      const b = ev.target.closest("button"); if (!b || b.dataset.v === vista) return;
+      vista = b.dataset.v; estado.limite = 25;
+      cargarVista(); pintarVista(); pintarCarpetas(); renderTodo();
+    });
+  }
   const selP = $("#f-periodo");
   if (![...selP.options].some(o => o.value === estado.periodo)) estado.periodo = "30";
   selP.value = estado.periodo;

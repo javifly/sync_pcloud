@@ -27,6 +27,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 - Progreso legible para subidas de días: barras, % con 2 decimales, velocidad, tiempo restante y **hora estimada de fin**.
 - Log con **rotación** automática (`log_max_mb`, `log_copias`).
 - **Encriptado opcional por carpeta**, compatible con [rclone crypt](https://rclone.org/crypt/): en pCloud queda `documento.pdf.cry` (o con los nombres también encriptados), y quien lo encuentre no puede abrirlo. Herramienta propia para descifrar ficheros o carpetas enteras.
+- **Estadísticas de varios equipos** (opcional): cada PC comparte las suyas en pCloud y el informe muestra GENERAL (todos) o LOCAL (solo ese).
 - **Estadísticas** en `estadisticas.db` y un informe `estadisticas.html` con gráficas, filtros y exportación a Excel: lo subido y borrado por día, mes y año, velocidades de subida y bajada, espacio de la cuenta.
 
 ## Requisitos
@@ -49,7 +50,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 | `config.ini` | La configuración, con valores de ejemplo y todas las opciones explicadas. |
 | `key.ini` | *(Opcional, no viene en el repo)* lo crea el usuario si quiere: email y contraseña. |
 
-El programa crea solo, junto a ellos: `sync_pcloud.log` (y `.log.1`, `.log.2`...), `cache_sha1.json`, `config.lock`, `estadisticas.db` y `estadisticas.html`. Ninguno va al repositorio (`.gitignore`).
+El programa crea solo, junto a ellos: `sync_pcloud.log` (y `.log.1`, `.log.2`...), `cache_sha1.json`, `config.lock`, `estadisticas.db`, `estadisticas.html` y, si compartes estadísticas entre equipos, la carpeta `estadisticas_equipos`. Ninguno va al repositorio (`.gitignore`).
 
 ---
 
@@ -222,6 +223,24 @@ Las ejecuciones que no hacen nada (nube = local) no se guardan, para no llenarlo
 - Tema claro u oscuro según el de Windows. Las unidades se ajustan solas (MB, GB, TB, PB).
 
 Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin esperar a la próxima sincronización.
+
+### Varios equipos: estadísticas GENERAL y LOCAL
+
+Si varios PC suben al mismo pCloud, cada uno puede compartir sus estadísticas con los demás. En el `config.ini` de cada equipo:
+
+```ini
+estadisticas_nube = /sync_pcloud_estadisticas   ; una carpeta de pCloud solo para esto
+equipo = Oficina                                ; vacío = el nombre del PC en Windows
+```
+
+- Cada equipo sube a esa carpeta su base de estadísticas, comprimida, con un nombre como `20261228-7f3a9c_Oficina.db.gz`: un código que no se repite y el nombre del equipo, para que veas de quién es cada fichero. La sube cuando ha subido o borrado algo, ha tenido errores o ha abortado, y si no, cada 6 horas como señal de vida.
+- En cada ejecución baja las de los demás que hayan cambiado, a la carpeta `estadisticas_equipos` (junto a `config.ini`). Cada equipo solo escribe su fichero: nunca se pisan.
+- El informe tiene dos botones: **GENERAL**, que es la suma de todos los equipos y sale siempre al abrir, y **LOCAL**, solo este equipo. En GENERAL las carpetas salen como «Equipo · carpeta», las velocidades y los tests de bajada tienen una línea por equipo (cada uno tiene su conexión), el espacio de la cuenta se cuenta una sola vez y el Excel lleva una columna Equipo.
+- Avisos nuevos: un equipo que lleva más de 12 horas sin actualizar sus estadísticas, o que usa una versión más antigua del programa.
+- Si cambias `equipo =`, su fichero en la nube se renombra (el código no cambia). Si copias la carpeta del programa a otro PC, allí se crea un código nuevo. Para quitar un equipo retirado, borra su fichero de esa carpeta de pCloud.
+- La carpeta tiene que estar fuera de todas las `remota` (el espejo la borraría): si no, el programa avisa y las estadísticas se quedan solo en local.
+- En las carpetas con `encriptar_nombres = si`, lo que se sube a la nube no lleva los nombres de los ficheros: los demás equipos ven «(nombre oculto)». En tu propio equipo los ves siempre.
+- `--informe` usa las copias que ya tenga de los demás, sin conectarse.
 
 ---
 
