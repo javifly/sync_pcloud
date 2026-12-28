@@ -227,12 +227,14 @@ Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin es
 
 ### Varios equipos: estadísticas GENERAL y LOCAL
 
-Si varios PC suben al mismo pCloud, cada uno puede compartir sus estadísticas con los demás. En el `config.ini` de cada equipo:
+Si varios PC suben al mismo pCloud, cada uno comparte sus estadísticas con los demás. En el `config.ini`:
 
 ```ini
-estadisticas_nube = /sync_pcloud_estadisticas   ; una carpeta de pCloud solo para esto
+estadisticas_nube = /sync_pcloud_estadisticas   ; una carpeta de pCloud solo para esto (la misma en todos los PC)
 equipo = Oficina                                ; vacío = el nombre del PC en Windows
 ```
+
+`estadisticas_nube` **viene puesta por defecto**, así que funciona sin tocar nada; con un solo equipo no molesta (GENERAL es igual que LOCAL). Lo que se sube lleva los nombres de los ficheros (salvo en las carpetas con `encriptar_nombres = si`) y las líneas del log: si no quieres subir nada de esto a tu pCloud, déjala vacía y todo se queda en tu equipo.
 
 - Cada equipo sube a esa carpeta su base de estadísticas, comprimida, con un nombre como `20261228-7f3a9c_Oficina.db.gz`: un código que no se repite y el nombre del equipo, para que veas de quién es cada fichero. La sube cuando ha subido o borrado algo, ha tenido errores o ha abortado, y si no, cada 6 horas como señal de vida.
 - En cada ejecución baja las de los demás que hayan cambiado, a la carpeta `estadisticas_equipos` (junto a `config.ini`). Cada equipo solo escribe su fichero: nunca se pisan.

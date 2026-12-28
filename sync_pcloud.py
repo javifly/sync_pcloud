@@ -91,7 +91,7 @@ try:
 except ImportError:
     ENC = None
 
-VERSION = "2.16"
+VERSION = "2.17"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
