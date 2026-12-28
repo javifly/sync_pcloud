@@ -27,7 +27,7 @@ Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y ta
 - Progreso legible para subidas de días: barras, % con 2 decimales, velocidad, tiempo restante y **hora estimada de fin**.
 - Log con **rotación** automática (`log_max_mb`, `log_copias`).
 - **Encriptado opcional por carpeta**, compatible con [rclone crypt](https://rclone.org/crypt/): en pCloud queda `documento.pdf.cry` (o con los nombres también encriptados), y quien lo encuentre no puede abrirlo. Herramienta propia para descifrar ficheros o carpetas enteras.
-- **Estadísticas de varios equipos** (opcional): cada PC comparte las suyas en pCloud y el informe muestra GENERAL (todos) o LOCAL (solo ese).
+- **Estadísticas de varios equipos** (opcional): cada PC comparte las suyas en pCloud y el informe muestra GENERAL (todos) o el equipo que elijas.
 - **Estadísticas** en `estadisticas.db` y un informe `estadisticas.html` con gráficas, filtros y exportación a Excel: lo subido y borrado por día, mes y año, velocidades de subida y bajada, espacio de la cuenta.
 
 ## Requisitos
@@ -225,7 +225,7 @@ Las ejecuciones que no hacen nada (nube = local) no se guardan, para no llenarlo
 
 Si el programa se actualiza, `sync_pcloud.bat --informe` regenera el HTML sin esperar a la próxima sincronización.
 
-### Varios equipos: estadísticas GENERAL y LOCAL
+### Varios equipos: estadísticas GENERAL y por equipo
 
 Si varios PC suben al mismo pCloud, cada uno comparte sus estadísticas con los demás. En el `config.ini`:
 
@@ -234,11 +234,13 @@ estadisticas_nube = /sync_pcloud_estadisticas   ; una carpeta de pCloud solo par
 equipo = Oficina                                ; vacío = el nombre del PC en Windows
 ```
 
-`estadisticas_nube` **viene puesta por defecto**, así que funciona sin tocar nada; con un solo equipo no molesta (GENERAL es igual que LOCAL). Lo que se sube lleva los nombres de los ficheros (salvo en las carpetas con `encriptar_nombres = si`) y las líneas del log: si no quieres subir nada de esto a tu pCloud, déjala vacía y todo se queda en tu equipo.
+`estadisticas_nube` **viene puesta por defecto**, así que funciona sin tocar nada; con un solo equipo no molesta (el informe sale solo con ese equipo). Lo que se sube lleva los nombres de los ficheros (salvo en las carpetas con `encriptar_nombres = si`) y las líneas del log: si no quieres subir nada de esto a tu pCloud, déjala vacía y todo se queda en tu equipo.
 
 - Cada equipo sube a esa carpeta su base de estadísticas, comprimida, con un nombre como `20261228-7f3a9c_Oficina.db.gz`: un código que no se repite y el nombre del equipo, para que veas de quién es cada fichero. La sube cuando ha subido o borrado algo, ha tenido errores o ha abortado, y si no, cada 6 horas como señal de vida.
 - En cada ejecución baja las de los demás que hayan cambiado, a la carpeta `estadisticas_equipos` (junto a `config.ini`). Cada equipo solo escribe su fichero: nunca se pisan.
-- El informe tiene dos botones: **GENERAL**, que es la suma de todos los equipos y sale siempre al abrir, y **LOCAL**, solo este equipo. En GENERAL las carpetas salen como «Equipo · carpeta», las velocidades y los tests de bajada tienen una línea por equipo (cada uno tiene su conexión), el espacio de la cuenta se cuenta una sola vez y el Excel lleva una columna Equipo.
+- El informe tiene arriba un **selector**: **GENERAL**, la suma de todos los equipos, que sale siempre al abrir, o **un equipo concreto**, tanto este como cualquiera de los demás (con los datos que este PC bajó la última vez; al lado pone de cuándo son). Cambia todo el informe y también el Excel.
+- En GENERAL, las carpetas salen como «Equipo · carpeta», «Subido» y «Borrado de la nube» llevan debajo del total lo de cada equipo, las velocidades y los tests de bajada tienen una línea por equipo (cada uno tiene su conexión) y el Excel lleva una columna Equipo. El espacio de la cuenta se cuenta una sola vez.
+- En GENERAL, las gráficas de volumen por día, por mes y por año tienen además **su propio selector de equipo**, que cambia solo esa gráfica. Al abrir salen todas con todos los equipos.
 - Avisos nuevos: un equipo que lleva más de 12 horas sin actualizar sus estadísticas, o que usa una versión más antigua del programa.
 - **Logs**: junto a su base, cada equipo sube un fichero de texto con su log de los **últimos 7 días** (`20261228-7f3a9c_Oficina.log.txt`). En los avisos y en «Última copia correcta», **Ver log en pCloud** abre esa carpeta en la web de pCloud, para leer el log de cualquier equipo desde el tuyo. Los logs no se bajan: solo se leen en pCloud.
 - Si cambias `equipo =`, sus ficheros en la nube se renombran (el código no cambia). Si copias la carpeta del programa a otro PC, allí se crea un código nuevo. Para quitar un equipo retirado, borra su fichero de esa carpeta de pCloud.

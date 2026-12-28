@@ -40,7 +40,7 @@ cuenta en estadisticas.db, hace un test de bajada del fichero más grande que
 haya subido y regenera estadisticas.html (gráficas, filtros, exportar a Excel).
 Con "estadisticas_nube" en config.ini, además sube las de este equipo a esa
 carpeta de pCloud y baja las de los demás: el informe muestra GENERAL (todos
-los equipos) y LOCAL (solo este).
+los equipos) o el equipo que se elija.
 
 USO:
   python sync_pcloud.py [--config config.ini] [--simular] [--auto] [--informe]
@@ -91,7 +91,7 @@ try:
 except ImportError:
     ENC = None
 
-VERSION = "2.17"
+VERSION = "2.18"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años

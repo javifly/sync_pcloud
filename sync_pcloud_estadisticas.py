@@ -671,7 +671,16 @@ tbody tr:hover{background:color-mix(in srgb,var(--acento) 6%,transparent)}
 .etq.info{color:var(--info);border-color:color-mix(in srgb,var(--info) 40%,transparent)}
 .mas{margin-top:8px}
 .vistas{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.vistas .segmentado button{font-weight:650;letter-spacing:.03em;padding:7px 16px;min-height:36px}
+.vistas label{display:inline-flex;align-items:center;gap:8px;color:var(--suave)}
+.vistas select{font:inherit;font-weight:650;color:var(--texto);background:var(--panel);border:2px solid var(--acento);border-radius:8px;padding:6px 10px;min-height:38px;max-width:min(80vw,320px)}
+#f-carpeta{max-width:min(70vw,360px)}
+.tit .der{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sel-eq{font:inherit;font-size:12px;color:var(--texto);background:var(--panel);border:1px solid var(--borde);border-radius:7px;padding:3px 6px;min-height:28px;max-width:min(60vw,210px)}
+.desglose{margin-top:8px;padding-top:6px;border-top:1px solid var(--borde)}
+.desglose .eq-nom{font-size:12px;color:var(--suave);margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.desglose .eq-nom:first-child{margin-top:0}
+.tarjeta .desglose .trio{margin-top:0}
+.tarjeta .desglose .trio b{font-size:13px;font-weight:600}
 .vistas .peq{color:var(--suave);font-size:12px}
 .eq-punto{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:baseline}
 .lista-carpetas .eq-cab{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-weight:650;margin-top:8px;padding-top:6px;border-top:1px solid var(--borde)}
@@ -697,9 +706,8 @@ footer{color:var(--suave);font-size:12px;padding:18px 0 28px;line-height:1.6}
       <div class="sub" id="generado"></div>
     </div>
     <div class="vistas" id="vistas" hidden>
-      <span class="segmentado" id="f-vista" role="group" aria-label="Qué equipos ver">
-        <button type="button" data-v="general" title="Todos los equipos sumados">GENERAL</button><button type="button" data-v="local" id="b-local" title="Solo este equipo">LOCAL</button>
-      </span>
+      <label>Ver <select id="f-vista" autocomplete="off" title="Todos los equipos sumados, o solo uno"></select></label>
+      <span class="peq" id="vista-info"></span>
     </div>
     <button class="boton primario" id="exportar" type="button" title="Descarga un .xlsx con lo que estás viendo">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
@@ -748,13 +756,13 @@ footer{color:var(--suave);font-size:12px;padding:18px 0 28px;line-height:1.6}
     <section>
       <h2>Volumen subido y borrado</h2>
       <div class="rejilla2">
-        <div class="panel"><div class="tit"><h3>Por día</h3><span class="peq">últimos 30 días</span></div>
+        <div class="panel"><div class="tit"><h3>Por día</h3><span class="der"><span class="peq">últimos 30 días</span><select class="sel-eq" data-g="dia" autocomplete="off" aria-label="Equipo de la gráfica por día" hidden></select></span></div>
           <div class="leyenda"><span><i class="punto" style="background:var(--c-sub)"></i>Subido</span><span><i class="punto" style="background:var(--c-bor)"></i>Borrado</span></div>
           <div class="grafica" id="g-dia"></div></div>
-        <div class="panel"><div class="tit"><h3>Por mes</h3><span class="peq">todo el historial</span></div>
+        <div class="panel"><div class="tit"><h3>Por mes</h3><span class="der"><span class="peq">todo el historial</span><select class="sel-eq" data-g="mes" autocomplete="off" aria-label="Equipo de la gráfica por mes" hidden></select></span></div>
           <div class="leyenda"><span><i class="punto" style="background:var(--c-sub)"></i>Subido</span><span><i class="punto" style="background:var(--c-bor)"></i>Borrado</span><span><i class="punto" style="background:var(--c-acum);height:3px"></i>Subido acumulado (eje derecho)</span></div>
           <div class="grafica" id="g-mes"></div></div>
-        <div class="panel"><div class="tit"><h3>Por año</h3><span class="peq">todo el historial</span></div>
+        <div class="panel"><div class="tit"><h3>Por año</h3><span class="der"><span class="peq">todo el historial</span><select class="sel-eq" data-g="anio" autocomplete="off" aria-label="Equipo de la gráfica por año" hidden></select></span></div>
           <div class="leyenda"><span><i class="punto" style="background:var(--c-sub)"></i>Subido</span><span><i class="punto" style="background:var(--c-bor)"></i>Borrado</span></div>
           <div class="grafica" id="g-anio"></div></div>
         <div class="panel"><div class="tit"><h3>Espacio usado en la cuenta</h3><span class="peq">toda la cuenta · periodo elegido</span></div>
@@ -885,12 +893,15 @@ const MULTI = !!(datos && datos.multi);
 const VARIOS = MULTI && EQUIPOS.length > 1;
 const COLORES_EQ = ["#2f7ed8", "#f28e2b", "#16a37b", "#8b5cf6", "#d64545", "#17becf", "#9c6b4e", "#e377c2"];
 const colorEq = i => COLORES_EQ[i % COLORES_EQ.length];
-let vista = "general";                 // al abrir, siempre GENERAL
+let vista = "general";                 // al abrir, siempre GENERAL; si no, la posición de un equipo en EQUIPOS ("0", "1"...)
+const eqVista = () => vista === "general" ? null : EQUIPOS[Number(vista)];
+const VOL = {dia: "", mes: "", anio: ""};   // equipo de cada gráfica de volumen ("" = todos); no se recuerda
+const nomEq = eq => eq.nom + (eq.propio ? " (este equipo)" : "");
 let EQV = [], EJ = [], FI = [], MU = [], BA = [], DI = [], CU = [], ES = [], CARPETAS = [];
 let EJ_POR_ID = new Map();
 const porEquipo = () => EQV.length > 1;
 function cargarVista() {
-  EQV = (vista === "local" || !VARIOS) ? [PROPIO] : EQUIPOS.slice();
+  EQV = !VARIOS ? [PROPIO] : vista === "general" ? EQUIPOS.slice() : [eqVista()];
   const pref = EQV.length > 1;
   EJ = []; FI = []; MU = []; BA = []; DI = []; ES = [];
   const cuenta = new Map();
@@ -904,9 +915,9 @@ function cargarVista() {
     d.bajadas.forEach(r => BA.push(Object.assign(b(r[2]), {ts: r[0], ej: k + r[1], nombre: r[3], bytes: r[4], seg: r[5], res: r[6], det: r[7]})));
     d.dia.forEach(r => DI.push(Object.assign(b(r[1]), {fecha: r[0], sub: r[2], subN: r[3], bor: r[4], borN: r[5]})));
     d.estado.forEach(r => ES.push(Object.assign(b(r[0]), {remota: r[1], ts: r[2], res: r[3], tsOk: r[4], motivo: r[5] || ""})));
-    // Es la misma cuenta para todos: una sola lectura por día (la más reciente).
-    d.cuenta.forEach(r => { const a = cuenta.get(r[0]); if (!a || r[1] > a.ts) cuenta.set(r[0], {fecha: r[0], ts: r[1], usado: r[2], total: r[3]}); });
   });
+  // Es la misma cuenta para todos: se mire el equipo que se mire, una sola lectura por día (la más reciente).
+  EQUIPOS.forEach(eq => eq.datos.cuenta.forEach(r => { const a = cuenta.get(r[0]); if (!a || r[1] > a.ts) cuenta.set(r[0], {fecha: r[0], ts: r[1], usado: r[2], total: r[3]}); }));
   const porTs = (a, b) => a.ts - b.ts;
   EJ.sort(porTs); FI.sort(porTs); MU.sort(porTs); BA.sort(porTs);
   DI.sort((a, b) => a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : 0);
@@ -1174,24 +1185,25 @@ function graficaTiempo(cont, cfg) {
 }
 
 /* ======================== cálculos ======================== */
-function diasFiltrados() { return DI.filter(d => deCarpeta(d.carpeta)); }
-function sumaDias(filtro) {
+// eq: "" o sin poner = todos los de la vista; si no, la posición de un equipo en EQUIPOS
+function diasFiltrados(eq) { return DI.filter(d => deCarpeta(d.carpeta) && (eq == null || eq === "" || d.eqi === Number(eq))); }
+function sumaDias(filtro, eq) {
   let sub = 0, bor = 0, subN = 0, borN = 0;
-  diasFiltrados().forEach(d => { if (filtro(d.fecha)) { sub += d.sub; bor += d.bor; subN += d.subN; borN += d.borN; } });
+  diasFiltrados(eq).forEach(d => { if (filtro(d.fecha)) { sub += d.sub; bor += d.bor; subN += d.subN; borN += d.borN; } });
   return {sub, bor, subN, borN};
 }
-function serieDias30() {
+function serieDias30(eq) {
   const hoy = new Date(), cats = [], tips = [], claves = [];
   for (let i = 29; i >= 0; i--) {
     const d = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() - i), k = isoDia(d);
     claves.push(k); cats.push(`${d.getDate()}`); tips.push(`${DIAS_SEM[(d.getDay() + 6) % 7]} ${d.getDate()} ${MESES[d.getMonth()]} ${d.getFullYear()}`);
   }
   const m = new Map(claves.map(k => [k, {sub: 0, bor: 0, subN: 0, borN: 0}]));
-  diasFiltrados().forEach(d => { const x = m.get(d.fecha); if (x) { x.sub += d.sub; x.bor += d.bor; x.subN += d.subN; x.borN += d.borN; } });
+  diasFiltrados(eq).forEach(d => { const x = m.get(d.fecha); if (x) { x.sub += d.sub; x.bor += d.bor; x.subN += d.subN; x.borN += d.borN; } });
   return {claves, cats, tips, vals: claves.map(k => m.get(k))};
 }
-function serieMeses() {
-  const ds = diasFiltrados();
+function serieMeses(eq) {
+  const ds = diasFiltrados(eq);
   if (!ds.length) return {claves: [], vals: []};
   const primero = ds[0].fecha.slice(0, 7), hoy = new Date();
   const claves = [];
@@ -1205,8 +1217,8 @@ function serieMeses() {
   const vals = claves.map(k => { const v = m.get(k); acum += v.sub; return Object.assign({acum}, v); });
   return {claves, vals};
 }
-function serieAnios() {
-  const ds = diasFiltrados();
+function serieAnios(eq) {
+  const ds = diasFiltrados(eq);
   if (!ds.length) return {claves: [], vals: []};
   const y0 = Number(ds[0].fecha.slice(0, 4)), y1 = new Date().getFullYear(), claves = [];
   for (let y = y0; y <= y1; y++) claves.push(String(y));
@@ -1250,7 +1262,7 @@ function renderAvisos() {
   });
   const ultB = BA.filter(b => deCarpeta(b.carpeta)).slice(-1)[0];
   if (ultB && ultB.res !== "OK") av.push(["amarillo", `El último test de bajada${porEquipo() ? " (" + esc(ultB.eq) + ")" : ""} (${fmtFechaHora(ultB.ts)}) falló: ${esc(ultB.det || "sin detalle")}. ${enlacesLog(EQUIPOS[ultB.eqi])}`]);
-  if (porEquipo()) EQV.filter(eq => !eq.propio).forEach(eq => {
+  EQV.filter(eq => !eq.propio).forEach(eq => {
     if (AHORA - eq.actualizado > 12 * 3600) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> no actualiza sus estadísticas desde ${eq.actualizado ? fmtHace(eq.actualizado) + " (" + fmtFechaHora(eq.actualizado) + ")" : "hace mucho"}. ¿Está apagado o ha dejado de sincronizar? ${enlacesLog(eq)}`]);
     if (cmpVersion(eq.version, PROPIO.version) < 0) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> usa sync_pcloud ${esc(eq.version || "antiguo")} y este ${esc(PROPIO.version)}: conviene actualizarlo.`]);
   });
@@ -1290,15 +1302,17 @@ function renderTarjetas() {
     : visibles.map(e => filaCopia(e, e.carpeta)).join("");
   t.push(`<div class="tarjeta"><h3>Última copia correcta</h3><div class="lista-carpetas">${lista || '<div class="peq">Todavía no hay ejecuciones registradas.</div>'}</div></div>`);
   // Subido y borrado
-  const sh = sumaDias(f => f === hoy), sm = sumaDias(f => f.slice(0, 7) === mes), sa = sumaDias(f => f.slice(0, 4) === anio);
-  t.push(`<div class="tarjeta"><h3>Subido</h3><div class="trio">
-     <div><span class="peq">Hoy</span><b>${fmtBytes(sh.sub)}</b><span class="peq">${sh.subN} fich.</span></div>
-     <div><span class="peq">Este mes</span><b>${fmtBytes(sm.sub)}</b><span class="peq">${sm.subN} fich.</span></div>
-     <div><span class="peq">Este año</span><b>${fmtBytes(sa.sub)}</b><span class="peq">${sa.subN} fich.</span></div></div></div>`);
-  t.push(`<div class="tarjeta"><h3>Borrado de la nube</h3><div class="trio">
-     <div><span class="peq">Hoy</span><b>${fmtBytes(sh.bor)}</b><span class="peq">${sh.borN} fich.</span></div>
-     <div><span class="peq">Este mes</span><b>${fmtBytes(sm.bor)}</b><span class="peq">${sm.borN} fich.</span></div>
-     <div><span class="peq">Este año</span><b>${fmtBytes(sa.bor)}</b><span class="peq">${sa.borN} fich.</span></div></div></div>`);
+  const TRAMOS = [["Hoy", f => f === hoy], ["Este mes", f => f.slice(0, 7) === mes], ["Este año", f => f.slice(0, 4) === anio]];
+  const sumas = eq => TRAMOS.map(([, f]) => sumaDias(f, eq));
+  const total = sumas();
+  // Con varios equipos a la vista, debajo del total lo de cada uno (con una carpeta elegida no: es de un solo equipo).
+  const partes = porEquipo() && !estado.carpeta ? EQV.map(eq => { const i = EQUIPOS.indexOf(eq); return {eq, i, v: sumas(i)}; }) : [];
+  [["Subido", "sub"], ["Borrado de la nube", "bor"]].forEach(([titulo, k]) => {
+    t.push(`<div class="tarjeta"><h3>${titulo}</h3><div class="trio">` +
+      TRAMOS.map(([n], x) => `<div><span class="peq">${n}</span><b>${fmtBytes(total[x][k])}</b><span class="peq">${total[x][k + "N"]} fich.</span></div>`).join("") + `</div>` +
+      (partes.length ? `<div class="desglose">` + partes.map(({eq, i, v}) => `<div class="eq-nom" title="${esc(eq.nom)}"><i class="eq-punto" style="background:${colorEq(i)}"></i>${esc(eq.nom)}</div><div class="trio">` +
+        v.map(x => `<div title="${x[k + "N"]} fichero(s)"><b>${fmtBytes(x[k])}</b></div>`).join("") + `</div>`).join("") + `</div>` : "") + `</div>`);
+  });
   // Velocidad de subida, últimos 30 días
   const e30 = EJ.filter(e => deCarpeta(e.carpeta) && e.ts >= AHORA - 30 * 86400 && e.seg > 0);
   const bs = BA.filter(b => deCarpeta(b.carpeta));
@@ -1327,23 +1341,35 @@ function renderTarjetas() {
 }
 
 /* ======================== render: gráficas ======================== */
+function pintarSelectoresVolumen() {
+  // Solo en GENERAL y sin carpeta elegida (una carpeta ya es de un solo equipo).
+  const hay = porEquipo() && !estado.carpeta;
+  document.querySelectorAll(".sel-eq").forEach(sel => {
+    const g = sel.dataset.g;
+    if (!hay) VOL[g] = "";
+    sel.hidden = !hay;
+    sel.innerHTML = `<option value="">Todos los equipos</option>` + EQV.map(eq => `<option value="${EQUIPOS.indexOf(eq)}">${esc(nomEq(eq))}</option>`).join("");
+    sel.value = VOL[g];
+  });
+}
 function renderGraficas() {
+  pintarSelectoresVolumen();
   const r = rango(), cSub = css("--c-sub"), cBor = css("--c-bor"), cAcum = css("--c-acum");
   // Volumen diario
-  const d30 = serieDias30();
+  const d30 = serieDias30(VOL.dia);
   graficaCategorias($("#g-dia"), {titulo: "Volumen por día", cats: d30.cats, tips: d30.tips, anchoEtq: 26,
     series: [{nombre: "Subido", color: cSub, vals: d30.vals.map(v => v.sub)}, {nombre: "Borrado", color: cBor, vals: d30.vals.map(v => v.bor)}],
     extraTip: i => `<div class="peq" style="color:var(--suave)">${d30.vals[i].subN} subido(s) · ${d30.vals[i].borN} borrado(s)</div>`,
     vacio: "Sin subidas ni borrados en los últimos 30 días"});
   // Mensual
-  const sm = serieMeses();
+  const sm = serieMeses(VOL.mes);
   graficaCategorias($("#g-mes"), {titulo: "Volumen por mes", cats: sm.claves.map(k => { const [y, m] = k.split("-"); return m === "01" || sm.claves.length <= 12 ? MESES[m - 1] + (m === "01" ? " " + y.slice(2) : "") : MESES[m - 1]; }),
     tips: sm.claves.map(fmtMes), anchoEtq: 44,
     series: [{nombre: "Subido", color: cSub, vals: sm.vals.map(v => v.sub)}, {nombre: "Borrado", color: cBor, vals: sm.vals.map(v => v.bor)},
       {nombre: "Subido acumulado", color: cAcum, tipo: "linea", vals: sm.vals.map(v => v.acum)}],
     vacio: "Todavía no hay historial"});
   // Anual
-  const sa = serieAnios();
+  const sa = serieAnios(VOL.anio);
   graficaCategorias($("#g-anio"), {titulo: "Volumen por año", cats: sa.claves, anchoEtq: 40,
     series: [{nombre: "Subido", color: cSub, vals: sa.vals.map(v => v.sub)}, {nombre: "Borrado", color: cBor, vals: sa.vals.map(v => v.bor)}],
     extraTip: i => `<div class="peq" style="color:var(--suave)">${sa.vals[i].subN} subido(s) · ${sa.vals[i].borN} borrado(s)</div>`,
@@ -1581,16 +1607,17 @@ function exportarExcel() {
   hojas.push(["Filtros", [["Dato", "t"], ["Valor", "t"]], [
     ["Generado", fmtFechaHora(datos.generado)], ["Exportado", fmtFechaHora(Date.now() / 1000)],
     ["Vista", textoVista()],
+    ...(porEquipo() ? [["Días", "dia"], ["Meses", "mes"], ["Años", "anio"]].map(([n, g]) => [`Equipo de la hoja ${n}`, VOL[g] === "" ? "Todos" : EQUIPOS[Number(VOL[g])].nom]) : []),
     ["Carpeta", estado.carpeta || "Todas"], ["Periodo (velocidades, espacio y tablas)", textoPeriodo()],
     ["Búsqueda en tablas", estado.buscar || "(ninguna)"], ["Unidad de velocidad", U],
     ["Nota", "Volúmenes en GB (1 GB = 1024³ bytes). 'Días' son siempre los últimos 30; 'Meses' y 'Años', todo el historial."]], [40, 70]]);
-  const d30 = serieDias30();
+  const d30 = serieDias30(VOL.dia);
   hojas.push(["Días (30)", [["Fecha", "f"], ["Subido (GB)", "n"], ["Ficheros subidos", "i"], ["Borrado (GB)", "n"], ["Ficheros borrados", "i"]],
     d30.claves.map((k, i) => [serialExcel(diaDeIso(k).getTime() / 1000), gb(d30.vals[i].sub), d30.vals[i].subN, gb(d30.vals[i].bor), d30.vals[i].borN])]);
-  const sm = serieMeses();
+  const sm = serieMeses(VOL.mes);
   hojas.push(["Meses", [["Mes", "t"], ["Subido (GB)", "n"], ["Ficheros subidos", "i"], ["Borrado (GB)", "n"], ["Ficheros borrados", "i"], ["Subido acumulado (GB)", "n"]],
     sm.claves.map((k, i) => [k, gb(sm.vals[i].sub), sm.vals[i].subN, gb(sm.vals[i].bor), sm.vals[i].borN, gb(sm.vals[i].acum)])]);
-  const sa = serieAnios();
+  const sa = serieAnios(VOL.anio);
   hojas.push(["Años", [["Año", "t"], ["Subido (GB)", "n"], ["Ficheros subidos", "i"], ["Borrado (GB)", "n"], ["Ficheros borrados", "i"]],
     sa.claves.map((k, i) => [k, gb(sa.vals[i].sub), sa.vals[i].subN, gb(sa.vals[i].bor), sa.vals[i].borN])]);
   hojas.push(["Cuenta", [["Fecha", "fh"], ["Usado (GB)", "n"], ["Capacidad (GB)", "n"], ["Usado (%)", "n"]],
@@ -1630,7 +1657,7 @@ function exportarExcel() {
     ["xl/workbook.xml", wb], ["xl/_rels/workbook.xml.rels", rels], ["xl/styles.xml", ESTILOS], ...ficheros]);
   const a = document.createElement("a"), hoy = new Date();
   a.href = URL.createObjectURL(blob);
-  a.download = `estadisticas_sync_pcloud_${VARIOS ? vista + "_" : ""}${isoDia(hoy)}_${p2(hoy.getHours())}${p2(hoy.getMinutes())}.xlsx`;
+  a.download = `estadisticas_sync_pcloud_${VARIOS ? (eqVista() ? eqVista().nom.replace(/[^\p{L}\p{N}._-]+/gu, "_") : "general") + "_" : ""}${isoDia(hoy)}_${p2(hoy.getHours())}${p2(hoy.getMinutes())}.xlsx`;
   document.body.appendChild(a); a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
@@ -1638,7 +1665,7 @@ function exportarExcel() {
 /* ======================== montaje ======================== */
 function textoVista() {
   if (!VARIOS) return PROPIO && PROPIO.nom && MULTI ? `este equipo (${PROPIO.nom})` : "este equipo";
-  return vista === "local" ? `LOCAL: solo ${PROPIO.nom}` : `GENERAL: ${EQUIPOS.length} equipos (${EQUIPOS.map(e => e.nom).join(", ")})`;
+  return eqVista() ? `solo ${nomEq(eqVista())}` : `GENERAL: ${EQUIPOS.length} equipos (${EQUIPOS.map(e => e.nom).join(", ")})`;
 }
 function pintarCarpetas() {
   const selC = $("#f-carpeta");
@@ -1647,13 +1674,16 @@ function pintarCarpetas() {
   selC.value = estado.carpeta;
 }
 function pintarVista() {
-  document.querySelectorAll("#f-vista button").forEach(b => b.classList.toggle("on", b.dataset.v === vista));
+  const eq = eqVista();
+  $("#f-vista").value = vista;
+  // De los demás equipos se ve lo último que bajó este PC.
+  $("#vista-info").innerHTML = eq ? [eq.propio ? "" : eq.actualizado ? `<span title="${fmtFechaHora(eq.actualizado)}">datos de ${fmtHace(eq.actualizado)}</span>` : "", `<span class="enlaces-log">${enlacesLog(eq)}</span>`].filter(Boolean).join(" · ") : "";
   $("#generado").innerHTML = `Actualizado el ${fmtFechaHora(datos.generado)} · sync_pcloud ${esc(datos.version || "")} · detalle de los últimos ${datos.dias_detalle} días` +
-    (MULTI ? `<br>${VARIOS ? "Vista " + esc(textoVista()) : "Estadísticas en la nube activadas: de momento solo hay datos de este equipo (" + esc(PROPIO.nom) + ")."}` : "");
+    (MULTI ? `<br>${VARIOS ? "Vista " + esc(eqVista() ? textoVista() : `GENERAL: ${EQUIPOS.length} equipos`) : "Estadísticas en la nube activadas: de momento solo hay datos de este equipo (" + esc(PROPIO.nom) + ")."}` : "");
 }
 function renderTodo() {
   renderAvisos(); renderTarjetas(); renderGraficas(); renderTabla();
-  $("#nota-filtros").textContent = `Mostrando: ${VARIOS ? textoVista().split(":")[0] + " · " : ""}${estado.carpeta || "todas las carpetas"} · ${textoPeriodo()}. ` +
+  $("#nota-filtros").textContent = `Mostrando: ${VARIOS ? (eqVista() ? nomEq(eqVista()) : "GENERAL") + " · " : ""}${estado.carpeta || "todas las carpetas"} · ${textoPeriodo()}. ` +
     "Los volúmenes por día, mes y año tienen su propio periodo (30 días / todo); el resto sigue el periodo elegido.";
 }
 function iniciar() {
@@ -1664,7 +1694,7 @@ function iniciar() {
   }
   cargarVista();
   pintarVista();
-  $("#pie").innerHTML = (MULTI ? `<b>GENERAL</b> suma todos los equipos que suben sus estadísticas a pCloud; <b>LOCAL</b> es solo este equipo. Las velocidades no se mezclan: cada equipo tiene su línea, porque cada uno tiene su conexión. El espacio de la cuenta es el mismo para todos.
+  $("#pie").innerHTML = (MULTI ? `<b>GENERAL</b> suma todos los equipos que suben sus estadísticas a pCloud; en el selector de arriba puedes ver uno solo (de los demás, con los datos que este equipo bajó la última vez). Las velocidades no se mezclan: cada equipo tiene su línea, porque cada uno tiene su conexión. El espacio de la cuenta es el mismo para todos.
     En las carpetas con los nombres encriptados, los demás equipos ven «${esc("(nombre oculto)")}» en vez del nombre de cada fichero.<br>` : "") + `Volúmenes en unidades de 1024 (como Windows): 1 GB = 1024³ bytes. Velocidades en MB/s (1024² bytes/s) o Mbps (millones de bits/s, como tu contrato de fibra).<br>
     «Pico» = el mejor minuto. La velocidad de subida es la que quedaba libre en tu línea: si a la vez hay otros envíos, baja aunque pCloud no tenga la culpa.<br>
     El detalle (ficheros, ejecuciones, minutos y bajadas) se guarda ${datos.dias_detalle} días; los totales por día, mes y año, siempre.`;
@@ -1672,12 +1702,15 @@ function iniciar() {
   pintarCarpetas();
   if (VARIOS) {
     $("#vistas").hidden = false;
-    $("#b-local").textContent = `LOCAL · ${PROPIO.nom}`;
-    $("#f-vista").addEventListener("click", ev => {
-      const b = ev.target.closest("button"); if (!b || b.dataset.v === vista) return;
-      vista = b.dataset.v; estado.limite = 25;
+    const selV = $("#f-vista");
+    selV.innerHTML = `<option value="general">GENERAL (todos los equipos)</option>` + EQUIPOS.map((eq, i) => `<option value="${i}">${esc(nomEq(eq))}</option>`).join("");
+    selV.value = vista;
+    selV.addEventListener("change", () => {
+      vista = selV.value; estado.limite = 25;
+      Object.keys(VOL).forEach(g => { VOL[g] = ""; });
       cargarVista(); pintarVista(); pintarCarpetas(); renderTodo();
     });
+    document.querySelectorAll(".sel-eq").forEach(sel => sel.addEventListener("change", () => { VOL[sel.dataset.g] = sel.value; renderGraficas(); }));
   }
   const selP = $("#f-periodo");
   if (![...selP.options].some(o => o.value === estado.periodo)) estado.periodo = "30";
