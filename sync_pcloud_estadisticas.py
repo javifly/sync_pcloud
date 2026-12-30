@@ -40,7 +40,7 @@ import sqlite3
 import threading
 import time
 
-VERSION_ESQUEMA = 3         # 2: columna "oculto" (nombres que no se suben a la nube) · 3: motivo de los abortos
+VERSION_ESQUEMA = 4         # 2: columna "oculto" (nombres que no se suben a la nube) · 3: motivo de los abortos · 4: avance
 NOMBRE_OCULTO = "(nombre oculto)"
 PATRON_NUBE = re.compile(r"^(\d{8}-[0-9a-f]{6})_(.+)\.db\.gz$")
 DIAS_DETALLE = 365          # muestra, fichero, ejecucion y bajada
@@ -128,6 +128,16 @@ CREATE TABLE IF NOT EXISTS estado (
     resultado_ultima TEXT,
     ts_ultima_ok     INTEGER
 );
+CREATE TABLE IF NOT EXISTS avance (              -- subida en marcha; se quita al terminar
+    ejecucion_id INTEGER PRIMARY KEY,
+    ts           INTEGER NOT NULL,   -- cuándo se apuntó
+    ts_inicio    INTEGER NOT NULL,   -- cuándo empezó a subir
+    hecho        INTEGER NOT NULL,   -- bytes
+    total        INTEGER NOT NULL,
+    terminados   INTEGER NOT NULL,   -- ficheros
+    ficheros     INTEGER NOT NULL,
+    quedan       INTEGER             -- segundos estimados
+);
 """
 
 _SUMA_DIA = """
@@ -212,6 +222,7 @@ class Estadisticas:
         así que cualquier ejecución a medias es de una anterior que se cortó.
         Sus datos se reconstruyen con lo que llegó a guardarse."""
         def f(c):
+            c.execute("DELETE FROM avance")
             for (ej_id, ts0) in c.execute("SELECT id, ts_inicio FROM ejecucion WHERE ts_fin IS NULL").fetchall():
                 env, seg, ts_m, pico = c.execute(
                     "SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(segundos),0), MAX(ts), "
@@ -261,6 +272,16 @@ class Estadisticas:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (int(time.time()), ejecucion_id, carpeta, nombre, int(bytes_), float(segundos), resultado,
              detalle[:500], 1 if oculto else 0)))
+
+    def avance(self, ejecucion_id, a):
+        """Por dónde va la subida en marcha (a=None: ya no hay ninguna)."""
+        if a is None:
+            self._tx(lambda c: c.execute("DELETE FROM avance WHERE ejecucion_id=?", (ejecucion_id,)))
+            return
+        self._tx(lambda c: c.execute(
+            "INSERT OR REPLACE INTO avance VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ejecucion_id, int(time.time()), int(a["ts_inicio"]), int(a["hecho"]), int(a["total"]),
+             int(a["terminados"]), int(a["ficheros"]), None if a["quedan"] is None else int(a["quedan"]))))
 
     # --- meta y varios equipos ----------------------------------------------
     def meta(self, clave, defecto=None):
@@ -324,7 +345,7 @@ class Estadisticas:
         with self._lock:
             propio = _seccion(self.con, self.dias)
         equipos = [{"cod": self.meta("codigo", "local"), "nombre": equipo or self.meta("equipo", "") or "Este equipo",
-                    "version": version, "actualizado": ahora, "propio": True, "datos": propio}]
+                    "version": version, "actualizado": ahora, "senal": int(self.meta("senal", 0) or 0), "propio": True, "datos": propio}]
         for ruta in otros:
             try:
                 con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
@@ -333,7 +354,8 @@ class Estadisticas:
                     equipos.append({"cod": m.get("codigo", os.path.basename(ruta)),
                                     "nombre": m.get("equipo") or m.get("codigo", "?"),
                                     "version": m.get("version_programa", ""),
-                                    "actualizado": int(m.get("actualizado") or 0), "propio": False,
+                                    "actualizado": int(m.get("actualizado") or 0),
+                                    "senal": int(m.get("actualizado") or 0), "propio": False,
                                     "datos": _seccion(con, self.dias)})
                 finally:
                     con.close()
@@ -395,6 +417,7 @@ def _seccion(c, dias):
                       "WHERE ts >= ? ORDER BY ts", (limite,)),
         "bajadas": q("SELECT ts, ejecucion_id, carpeta, nombre, bytes, ROUND(segundos, 1), resultado, detalle "
                      "FROM bajada WHERE ts >= ? ORDER BY ts", (limite,)),
+        "avance": q("SELECT ejecucion_id, ts, ts_inicio, hecho, total, terminados, ficheros, quedan FROM avance"),
     }
     return d
 
@@ -490,6 +513,7 @@ class Ejecucion:
             self.est.hubo_cambios = True
 
         def f(c):
+            c.execute("DELETE FROM avance WHERE ejecucion_id=?", (self.id,))
             if hizo_algo:
                 c.execute("UPDATE ejecucion SET ts_fin=?, subido_bytes=?, subido_ficheros=?, borrado_bytes=?, "
                           "borrado_ficheros=?, enviado_bytes=?, segundos_subida=?, pico_bps=?, pendientes=?, "
@@ -617,6 +641,9 @@ section > h2{font-size:16px;margin:0 0 10px;font-weight:650}
 .avisos{display:flex;flex-direction:column;gap:6px;margin-top:14px}
 .aviso{border-radius:8px;padding:8px 12px;border:1px solid;font-size:13px;display:flex;gap:8px;align-items:flex-start}
 .aviso.mal{border-color:color-mix(in srgb,var(--mal) 45%,transparent);background:color-mix(in srgb,var(--mal) 10%,var(--panel))}
+.aviso.info{border-color:color-mix(in srgb,var(--acento) 45%,transparent);background:color-mix(in srgb,var(--acento) 9%,var(--panel))}
+.aviso .mini{display:block;height:5px;border-radius:3px;background:var(--borde);margin-top:5px;max-width:420px;overflow:hidden}
+.aviso .mini i{display:block;height:100%;background:var(--c-sub)}
 .aviso.amarillo{border-color:color-mix(in srgb,var(--aviso) 45%,transparent);background:color-mix(in srgb,var(--aviso) 12%,var(--panel))}
 .tarjetas{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 @media (max-width:1000px){.tarjetas{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -897,7 +924,8 @@ let vista = "general";                 // al abrir, siempre GENERAL; si no, la p
 const eqVista = () => vista === "general" ? null : EQUIPOS[Number(vista)];
 const VOL = {dia: "", mes: "", anio: ""};   // equipo de cada gráfica de volumen ("" = todos); no se recuerda
 const nomEq = eq => eq.nom + (eq.propio ? " (este equipo)" : "");
-let EQV = [], EJ = [], FI = [], MU = [], BA = [], DI = [], CU = [], ES = [], CARPETAS = [];
+let EQV = [], EJ = [], FI = [], MU = [], BA = [], DI = [], CU = [], ES = [], CARPETAS = [], MARCHA = new Map();
+const SIN_SENAL = 12 * 3600;            // más de esto sin saber de un equipo: apagado, cortado o parado
 let EJ_POR_ID = new Map();
 const porEquipo = () => EQV.length > 1;
 function cargarVista() {
@@ -924,6 +952,15 @@ function cargarVista() {
   ES.sort((a, b) => a.carpeta.localeCompare(b.carpeta, "es"));
   CU = [...cuenta.values()].sort(porTs);
   EJ_POR_ID = new Map(EJ.map(e => [e.id, e]));
+  // Lo que está en marcha ahora: la última ejecución sin terminar de cada equipo.
+  MARCHA = new Map();
+  EQV.forEach(eq => {
+    const eqi = EQUIPOS.indexOf(eq), e = EJ.filter(x => x.eqi === eqi && x.res === "EN_CURSO").slice(-1)[0];
+    if (!e) return;
+    const a = (eq.datos.avance || []).find(x => eq.cod + ":" + x[0] === e.id), senal = Math.max(eq.senal || 0, a ? a[1] : 0, e.ts);
+    MARCHA.set(eqi, {eqi, carpeta: e.carpeta, carpetaSola: e.carpetaSola, ts: e.ts, senal, viva: AHORA - senal <= SIN_SENAL,
+      av: a ? {ts: a[1], ini: a[2], hecho: a[3], total: a[4], listos: a[5], n: a[6], quedan: a[7], pct: a[4] ? Math.min(100, 100 * a[3] / a[4]) : 0} : null});
+  });
   const cs = new Set();
   [ES, DI, EJ].forEach(a => a.forEach(x => x.carpeta && cs.add(x.carpeta)));
   CARPETAS = [...cs].sort((a, b) => a.localeCompare(b, "es"));
@@ -1251,9 +1288,20 @@ function previsionLlenado() {
 function renderAvisos() {
   const av = [];
   const carpetasVista = ES.filter(e => deCarpeta(e.carpeta));
+  const enMarcha = [...MARCHA.values()].filter(m => m.viva);
+  enMarcha.filter(m => deCarpeta(m.carpeta)).forEach(m => {
+    const a = m.av, queda = a && a.quedan != null ? a.quedan - (AHORA - a.ts) : null;
+    av.push(["info", `<b>${esc(m.carpeta)}</b>: ` + (a
+      ? `subiendo desde hace ${fmtDur(AHORA - a.ini)} · ${fmtBytes(a.hecho)} de ${fmtBytes(a.total)} (${nf0.format(Math.floor(a.pct))} %)` +
+        (a.n > 1 ? ` · ${a.listos} de ${a.n} ficheros terminados` : "") + (queda != null ? (queda > 60 ? ` · quedan unas ${fmtDur(queda)}` : " · a punto de terminar") : "")
+      : `en marcha desde ${fmtHace(m.ts)} (leyendo, comparando o verificando)`) +
+      ` · señal ${fmtHace(m.senal)}. ${enlacesLog(EQUIPOS[m.eqi])}` + (a ? `<span class="mini"><i style="width:${a.pct.toFixed(1)}%"></i></span>` : "")]);
+  });
   carpetasVista.forEach(e => {
-    if (!e.tsOk) av.push(["mal", `<b>${esc(e.carpeta)}</b>: todavía no hay ninguna copia correcta registrada.`]);
-    else if (AHORA - e.tsOk > 86400) av.push(["amarillo", `<b>${esc(e.carpeta)}</b>: la última copia correcta fue ${fmtHace(e.tsOk)} (${fmtFechaHora(e.tsOk)}).`]);
+    const m = enMarcha.find(x => x.eqi === e.eqi);
+    if (m && m.carpeta === e.carpeta) { /* se está copiando ahora mismo: no se avisa de que la copia es antigua */ }
+    else if (!e.tsOk) av.push(["mal", `<b>${esc(e.carpeta)}</b>: todavía no hay ninguna copia correcta registrada.`]);
+    else if (AHORA - e.tsOk > 86400) av.push(["amarillo", `<b>${esc(e.carpeta)}</b>: la última copia correcta fue ${fmtHace(e.tsOk)} (${fmtFechaHora(e.tsOk)}).` + (m ? ` Espera su turno: ese equipo está ahora con «${esc(m.carpetaSola)}».` : "")]);
     if (e.res && !["OK", "OK_PENDIENTES"].includes(e.res) && e.ts) {
       const eq = EQUIPOS[e.eqi], enl = enlacesLog(eq);
       av.push(["mal", `<b>${esc(e.carpeta)}</b>: la última ejecución (${fmtFechaHora(e.ts)}) terminó como «${esc((ETQ[e.res] || [e.res])[0])}»` +
@@ -1263,12 +1311,13 @@ function renderAvisos() {
   const ultB = BA.filter(b => deCarpeta(b.carpeta)).slice(-1)[0];
   if (ultB && ultB.res !== "OK") av.push(["amarillo", `El último test de bajada${porEquipo() ? " (" + esc(ultB.eq) + ")" : ""} (${fmtFechaHora(ultB.ts)}) falló: ${esc(ultB.det || "sin detalle")}. ${enlacesLog(EQUIPOS[ultB.eqi])}`]);
   EQV.filter(eq => !eq.propio).forEach(eq => {
-    if (AHORA - eq.actualizado > 12 * 3600) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> no actualiza sus estadísticas desde ${eq.actualizado ? fmtHace(eq.actualizado) + " (" + fmtFechaHora(eq.actualizado) + ")" : "hace mucho"}. ¿Está apagado o ha dejado de sincronizar? ${enlacesLog(eq)}`]);
+    const m = MARCHA.get(EQUIPOS.indexOf(eq));
+    if (AHORA - eq.actualizado > SIN_SENAL) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> no actualiza sus estadísticas desde ${eq.actualizado ? fmtHace(eq.actualizado) + " (" + fmtFechaHora(eq.actualizado) + ")" : "hace mucho"}. ${m ? `Estaba con «${esc(m.carpetaSola)}»${m.av ? ` (${nf0.format(Math.floor(m.av.pct))} % subido)` : ""} y dejó de dar señal: ¿se ha apagado o se ha cortado?` : "¿Está apagado o ha dejado de sincronizar?"} ${enlacesLog(eq)}`]);
     if (cmpVersion(eq.version, PROPIO.version) < 0) av.push(["amarillo", `El equipo <b>${esc(eq.nom)}</b> usa sync_pcloud ${esc(eq.version || "antiguo")} y este ${esc(PROPIO.version)}: conviene actualizarlo.`]);
   });
   const c = CU[CU.length - 1];
   if (c && c.total > 0 && c.usado / c.total >= 0.9) av.push([c.usado / c.total >= 0.97 ? "mal" : "amarillo", `La cuenta está al ${nf0.format(100 * c.usado / c.total)} % (${fmtBytes(c.usado)} de ${fmtBytes(c.total)}).`]);
-  $("#avisos").innerHTML = av.map(a => `<div class="aviso ${a[0]}"><span>${a[0] === "mal" ? "⛔" : "⚠️"}</span><span>${a[1]}</span></div>`).join("");
+  $("#avisos").innerHTML = av.map(a => `<div class="aviso ${a[0]}"><span>${{mal: "⛔", info: "⏳"}[a[0]] || "⚠️"}</span><span>${a[1]}</span></div>`).join("");
 }
 function renderTarjetas() {
   const t = [], hoy = isoDia(new Date()), mes = hoy.slice(0, 7), anio = hoy.slice(0, 4);
@@ -1288,11 +1337,15 @@ function renderTarjetas() {
   }
   // Última copia por carpeta
   const filaCopia = (e, nombre, cls0) => {
-    const bien = e.tsOk && AHORA - e.tsOk <= 86400;
+    const bien = e.tsOk && AHORA - e.tsOk <= 86400, m = MARCHA.get(e.eqi);
+    if (m && m.viva && m.carpeta === e.carpeta)
+      return `<div class="${cls0 || ""}"><span class="nom" title="${esc(e.remota || "")}">${esc(nombre)}</span><span title="${e.tsOk ? "Última copia correcta: " + fmtFechaHora(e.tsOk) : "Primera copia"}">⏳ ${m.av ? "subiendo, " + nf0.format(Math.floor(m.av.pct)) + " %" : "en marcha"}${e.tsOk ? " · " + fmtHace(e.tsOk) : ""}</span></div>`;
     const cls = !e.tsOk ? "estado-mal" : bien ? "estado-ok" : "estado-av";
     return `<div class="${cls0 || ""}"><span class="nom" title="${esc(e.remota || "")}">${esc(nombre)}</span><span class="${cls}" title="${e.tsOk ? fmtFechaHora(e.tsOk) : ""}">${e.tsOk ? (bien ? "✓ " : "⚠ ") + fmtHace(e.tsOk) : "sin copia correcta"}</span></div>`;
   };
-  const visibles = ES.filter(e => deCarpeta(e.carpeta));
+  // Una carpeta que se está subiendo por primera vez aún no tiene estado: se añade.
+  const nuevas = [...MARCHA.values()].filter(m => m.viva && !ES.some(e => e.carpeta === m.carpeta));
+  const visibles = ES.concat(nuevas).filter(e => deCarpeta(e.carpeta));
   // Con varios equipos: el nombre del equipo una vez y sus carpetas debajo.
   const lista = porEquipo()
     ? EQV.map(eq => { const i = EQUIPOS.indexOf(eq), es = visibles.filter(e => e.eqi === i); if (!es.length) return "";

@@ -91,7 +91,7 @@ try:
 except ImportError:
     ENC = None
 
-VERSION = "2.18"
+VERSION = "2.19"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -1656,6 +1656,20 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         log.info("%s", linea_progreso("TOTAL", ancho, hecho, total_subir, vel, resto_txt,
                                       f"{panel['hechos']} de {N} terminados"), extra=ex)
 
+    def avance():
+        """Por dónde va la subida, para la señal de vida y el informe."""
+        ahora = time.time()
+        with panel["lock"]:
+            act = [(a["enviado"], a["total"], a["t"]) for a in panel["activos"].values()]
+            hecho, listos = panel["hechos_bytes"] + sum(a[0] for a in act), panel["hechos"]
+        vel = hecho / max(ahora - panel["t_ini"], 0.001)
+        quedan = None
+        if vel > 0:
+            peor = [(tot - env) / (env / max(ahora - t, 0.001)) for env, tot, t in act if env > 0]
+            quedan = max([(total_subir - hecho) / vel, 0] + peor)
+        return {"ts_inicio": panel["t_ini"], "hecho": hecho, "total": total_subir, "terminados": listos,
+                "ficheros": N, "quedan": quedan}
+
     def subir_uno(n, rel, motivo):
         l = loc[rel]
         vr = ver(rel)
@@ -1771,12 +1785,15 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
     muestreo = None
     if ej and N:
         muestreo = ESTAD.Muestreador(ej, lambda: (panel["bytes_red"], len(panel["activos"]))).iniciar()
+        opc["avance"] = (ej.id, avance)
     try:
         with ThreadPoolExecutor(max_workers=opc["paralelas"]) as pool:
             resultados = list(pool.map(lambda a: subir_uno(*a),
                                        [(n, rel, m) for n, (rel, m) in enumerate(subir, 1)]))
     finally:
         if muestreo:
+            opc["avance"] = None
+            ej.est.avance(ej.id, None)
             ej.fase_subida(*muestreo.parar())
     errores += sum(1 for r in resultados if r is False)
     if ej:
@@ -1900,14 +1917,85 @@ def cerrar_estadisticas(api, est, ejecuciones, opc, ruta_config):
         log.warning("[CUENTA] No se pudo leer el espacio de la cuenta: %s", e)
     if opc["test_bajada"] > 0:
         test_bajada(api, est, ejecuciones, opc["test_bajada"], opc.get("encriptados", {}))
+    with PUBLICANDO:                   # por si la última señal de vida aún se está enviando
+        publicar_estadisticas(api, est, opc, ruta_config)
+        est.cerrar()
+
+
+PUBLICANDO = threading.Lock()
+
+
+def publicar_estadisticas(api, est, opc, ruta_config, senal=False):
+    """Sube las de este equipo, baja las de los demás y regenera el informe."""
     otros = []
     if opc.get("estadisticas_nube"):
-        otros = estadisticas_en_nube(api, est, opc, ruta_config)
+        otros = estadisticas_en_nube(api, est, opc, ruta_config, senal)
     ruta_html = rutas_estadisticas(ruta_config)[1]
     if est.generar_html(ruta_html, VERSION, otros, bool(opc.get("estadisticas_nube")), opc.get("equipo", ""),
-                        enlaces_informe(opc)):
+                        enlaces_informe(opc)) and not senal:
         log.info("[ESTADÍSTICAS] Actualizado %s", ruta_html)
-    est.cerrar()
+
+
+PRIMERA_SENAL = 10 * 60                # las ejecuciones cortas no mandan ninguna
+CADA_SENAL = 60 * 60
+REINTENTO_SENAL = 10 * 60              # si no se pudo enviar
+CADA_AVANCE = 60                       # el avance se apunta en local cada minuto
+
+
+class SenalDeVida:
+    """Hilo que, mientras dura la ejecución, manda cada hora a pCloud las
+    estadísticas y el log de este equipo, baja las de los demás y regenera el
+    informe. Así una subida de varios días no parece un equipo apagado. No para
+    la subida, y si algo falla solo avisa."""
+
+    def __init__(self, api, est, opc, ruta_config):
+        self.args = (api, est, opc, ruta_config)
+        self._parar = threading.Event()
+        self._hilo = threading.Thread(target=self._bucle, daemon=True)
+        self._hilo.start()
+
+    def _bucle(self):
+        api, est, opc, ruta_config = self.args
+        proxima = time.time() + PRIMERA_SENAL
+        while not self._parar.wait(CADA_AVANCE):
+            try:
+                av = opc.get("avance")
+                if av:
+                    datos = av[1]()
+                    if opc.get("avance"):          # que no haya terminado mientras se calculaba
+                        est.avance(av[0], datos)
+                est.poner_meta("senal", int(time.time()))
+                if time.time() < proxima:
+                    continue
+                with PUBLICANDO:
+                    if self._parar.is_set():
+                        return
+                    proxima = time.time() + (CADA_SENAL if self._enviar(api, est, opc, ruta_config) else REINTENTO_SENAL)
+            except Exception as e:  # noqa
+                proxima = time.time() + REINTENTO_SENAL
+                log.warning("[SEÑAL] No se pudo mandar la señal de vida: %s", e)
+
+    @staticmethod
+    def _enviar(api, est, opc, ruta_config):
+        try:
+            info = api.call("userinfo")
+            if "usedquota" in info and "quota" in info:
+                est.cuenta(info["usedquota"], info["quota"])
+        except Exception:  # noqa
+            pass                        # el espacio de la cuenta puede esperar
+        opc["nube_ok"] = True
+        publicar_estadisticas(api, est, opc, ruta_config, senal=True)
+        # Al terminar hay que volver a subirlas aunque no haya más cambios: en la
+        # nube ha quedado esta ejecución como «en marcha».
+        est.hubo_cambios = True
+        if opc["nube_ok"]:
+            log.info("[SEÑAL] Sigue en marcha: %s.", "estadísticas y log enviados a pCloud, informe actualizado"
+                     if opc.get("estadisticas_nube") else "informe actualizado")
+        return opc["nube_ok"]
+
+    def parar(self):
+        self._parar.set()
+        self._hilo.join(timeout=5)
 
 
 # =========================================================================== #
@@ -1917,13 +2005,75 @@ CADA_SUBIDA_SIN_CAMBIOS = 6 * 3600     # señal de vida aunque no haya cambios
 DIAS_LOG_NUBE = 7                      # días de log que se suben a la nube
 
 
-def log_ultimos_dias(ruta, dias):
+_OCULTO = "(nombre oculto)"
+# En las carpetas con los nombres encriptados, lo que se sube del log es SOLO esto:
+# líneas fijas del programa, que nunca llevan nombres de ficheros...
+_LOG_FIJAS = re.compile(
+    r"$|=+$|\[.*\]  PASADA \d+ de|LOCAL: |NUBE:  pCloud:|\[[1-5]/5\] (LOCAL|NUBE|COMPARAR|PLAN|EJECUTAR)  |→ \d|"
+    r"  \(se sube ENCRIPTADO|"
+    r"· (Mismo nombre y tamaño|Distinto tamaño|Solo en local|Solo en la nube)[ (]|"
+    r"NUBE +> (borrar|crear carpetas) \.|NUBE > (borrando|creando) \d|LOCAL → NUBE > (subir \.|subiendo \d)|"
+    r"Nada: la nube ya es|Pasada terminada en |La carpeta local NO existe|Abortado|\[SEÑAL\] |\[ESTADÍSTICAS\] |"
+    r"TOTAL +\[[█░]+\] |NUBE  > \d+ de \d+ SHA-1|"
+    r"Ya hay otra ejecución en marcha|La ejecución anterior ")
+# ... y estas otras con el nombre tapado. Lo demás se quita: ante la duda, no se sube.
+_LOG_TAPAR = (
+    (re.compile(r"(\[\d+/\d+\] (?:empieza|OK)  ).*(  \(\d[^()]*(?:\([^()]*\))?\)"
+                r"(?:  \[encriptado\])?(?:  intento \d+/\d+)?(?:  · encriptado)?"
+                r"(?:  · verificado: SHA-1 igual en local y en nube)?)$"), r"\1%s\2" % _OCULTO),
+    (re.compile(r"(↑ subir   ).*(  \(\d[^()]*\))$"), r"\1%s\2" % _OCULTO),
+    (re.compile(r"(- borrar  |\+ carpeta |borrada carpeta  |borrado          |creada carpeta   ).*$"), r"\1%s" % _OCULTO),
+    # líneas de progreso: la barra y las cifras sí; el fichero (tras el ·), no
+    (re.compile(r"((?:\[\d+/\d+\]|LOCAL|NUBE) +\[[█░]+\] [^·]*· ).*$"), r"\1%s" % _OCULTO),
+    (re.compile(r"(\[\d+/\d+\] NUBE > verificando SHA-1 de ).*$"), r"\1%s" % _OCULTO),
+    (re.compile(r"(\[\d+/\d+\] (?:ERROR|VERIFICACIÓN FALLIDA)).*$"), r"\1 %s" % _OCULTO),
+    (re.compile(r"(\[[^\]]*\] (?:VERIFICADO|Error inesperado)).*$"), r"\1"),
+)
+
+
+class _SinNombres:
+    """Quita del log los nombres de los ficheros de las carpetas que se suben con
+    los nombres encriptados. Lee las líneas en orden, porque la cabecera de cada
+    pasada («NUBE: ... nombres encriptados») dice a qué carpeta pertenecen."""
+
+    def __init__(self):
+        self.oculta = True             # hasta ver una cabecera, no se sabe: se tapa
+        self.alguna = True             # ¿alguna carpeta de esta ejecución va así?
+
+    def linea(self, linea):
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \S+ +?)(?<=.{28})(.*)$", linea.rstrip("\r\n"))
+        if not m:                      # continuación (p. ej. el detalle de un error)
+            return None if self.oculta else linea
+        cab, txt = m.group(1), m.group(2)
+        if re.match(r"sync_pcloud \d", txt):
+            self.oculta = self.alguna = False
+        elif txt.startswith("NUBE:  pCloud:"):
+            self.oculta = txt.endswith("nombres encriptados)")
+            self.alguna = self.alguna or self.oculta
+        elif re.match(r"\[.*\]  PASADA \d+ de", txt):
+            self.oculta = True         # lo dirá la línea «NUBE:» que viene justo después
+        elif txt.startswith(("[CUENTA] ", "RESUMEN DE ", "FIN")):
+            self.oculta = False
+        elif txt.startswith("[BAJADA] Test de bajada (") and self.alguna:
+            return cab + re.sub(r"(\) del fichero [^:]*: ).*$", r"\1" + _OCULTO, txt) + "\n"
+        elif txt.startswith("[BAJADA] ") and "falló" in txt and self.alguna:
+            return cab + "[BAJADA] El test de bajada falló (detalle en el log local)\n"
+        if not self.oculta or _LOG_FIJAS.match(txt):
+            return linea
+        for patron, nuevo in _LOG_TAPAR:
+            if patron.match(txt):
+                return cab + patron.sub(nuevo, txt) + "\n"
+        return cab + "(línea oculta: carpeta con los nombres encriptados; está en el log local de ese equipo)\n"
+
+
+def log_ultimos_dias(ruta, dias, sin_nombres=False):
     """Las líneas de los últimos 'dias' días de sync_pcloud.log (y sus copias
     rotadas .1, .2...), de la más antigua a la más reciente. Las líneas sin fecha
-    (p. ej. las de un error) van con la última línea con fecha."""
+    (p. ej. las de un error) van con la última línea con fecha. sin_nombres: tapa
+    los nombres de las carpetas que los llevan encriptados (para subirlo a la nube)."""
     limite = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - dias * 86400))
     rutas = [f"{ruta}.{i}" for i in range(20, 0, -1) if os.path.exists(f"{ruta}.{i}")] + [ruta]
-    salida, dentro = [], False
+    salida, dentro, filtro = [], False, _SinNombres()
     for r in rutas:
         try:
             with open(r, encoding="utf-8", errors="replace") as f:
@@ -1931,7 +2081,9 @@ def log_ultimos_dias(ruta, dias):
                     m = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ", linea)
                     if m:
                         dentro = m.group(1) >= limite
-                    if dentro:
+                    if sin_nombres:
+                        linea = filtro.linea(linea)
+                    if dentro and linea is not None:
                         salida.append(linea)
         except OSError:
             continue
@@ -1987,12 +2139,14 @@ def copias_locales_equipos(ruta_config, codigo_propio=None):
                   if f.endswith(".db") and f[:-3] != codigo_propio and re.fullmatch(r"\d{8}-[0-9a-f]{6}", f[:-3]))
 
 
-def estadisticas_en_nube(api, est, opc, ruta_config):
-    """Sube las estadísticas de este equipo (si cambiaron o cada 6 h) y baja las de
+def estadisticas_en_nube(api, est, opc, ruta_config, senal=False):
+    """Sube las estadísticas de este equipo (si cambiaron, cada 6 h, al cambiar de
+    versión o siempre si es una señal de vida a media ejecución) y baja las de
     los demás que hayan cambiado. Devuelve las rutas locales de las de los demás.
     Nunca rompe nada: si algo falla, avisa y usa las copias que ya hubiera."""
     import gzip
     import shutil
+    nivel = logging.DEBUG if senal else logging.INFO    # la señal ya pone su propia línea
     local = carpeta_equipos(ruta_config)
     try:
         os.makedirs(local, exist_ok=True)
@@ -2030,7 +2184,8 @@ def estadisticas_en_nube(api, est, opc, ruta_config):
             actual[ext] = act
         mio = base_mio + ".db.gz"
         ultima = float(est.meta("nube_ultima_subida", 0) or 0)
-        if est.hubo_cambios or actual[".db.gz"] is None or renombrado or \
+        if senal or est.hubo_cambios or actual[".db.gz"] is None or renombrado or \
+                est.meta("nube_version") != VERSION or \
                 time.time() - ultima >= CADA_SUBIDA_SIN_CAMBIOS:
             tmp = os.path.join(local, mio + ".subiendo")
             try:
@@ -2038,13 +2193,14 @@ def estadisticas_en_nube(api, est, opc, ruta_config):
                 api.subir(fid, mio, tmp, time.time())
                 if opc.get("fichero_log") and os.path.exists(opc["fichero_log"]):
                     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(log_ultimos_dias(opc["fichero_log"], DIAS_LOG_NUBE))
+                        f.write(log_ultimos_dias(opc["fichero_log"], DIAS_LOG_NUBE, sin_nombres=True))
                     api.subir(fid, base_mio + ".log.txt", tmp, time.time())
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
             est.poner_meta("nube_ultima_subida", int(time.time()))
-            log.info("[ESTADÍSTICAS] Nube: subidas las de este equipo (%s), estadísticas y log de los últimos %d "
+            est.poner_meta("nube_version", VERSION)
+            log.log(nivel, "[ESTADÍSTICAS] Nube: subidas las de este equipo (%s), estadísticas y log de los últimos %d "
                      "días, a pCloud:%s", opc["equipo"], DIAS_LOG_NUBE, remota)
 
         # --- bajar las de los demás que hayan cambiado ---------------------
@@ -2087,8 +2243,9 @@ def estadisticas_en_nube(api, est, opc, ruta_config):
             json.dump(indice, f)
         os.replace(ruta_indice + ".tmp", ruta_indice)
         if bajados:
-            log.info("[ESTADÍSTICAS] Nube: bajadas las de %d equipo(s) que habían cambiado.", bajados)
+            log.log(nivel, "[ESTADÍSTICAS] Nube: bajadas las de %d equipo(s) que habían cambiado.", bajados)
     except Exception as e:  # noqa
+        opc["nube_ok"] = False
         log.warning("[ESTADÍSTICAS] Nube: no se pudieron sincronizar las estadísticas con pCloud (%s). "
                     "El informe usa las copias que ya había.", e)
     return copias_locales_equipos(ruta_config, est.meta("codigo"))
@@ -2303,6 +2460,7 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
     est = None
     if opc["estadisticas"] and not simular:
         est = abrir_estadisticas(ruta_config)
+    senal = SenalDeVida(api, est, opc, ruta_config) if est else None
     ejecuciones = []
 
     peor = 0
@@ -2360,7 +2518,9 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                     log.exception("[%s] Error inesperado: %s", nombre, e)
                     rc, acciones, pend = 2, -1, []
                     if ej:
-                        ej.motivo = f"error inesperado: {e}"
+                        # El motivo se sube a la nube: sin rutas si los nombres van encriptados.
+                        ej.motivo = (f"error inesperado ({e.__class__.__name__}); el detalle, en su log local"
+                                     if enc and nombres else f"error inesperado: {e}")
                 if rc in (2, 3) or simular:
                     break
                 if acciones == 0:
@@ -2393,6 +2553,8 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                 ej.fin({2: "ERROR", 3: "ABORTADO", 1: "ERRORES"}.get(
                     rc, "OK_PENDIENTES" if (pend or acciones) else "OK"), pendientes=len(pend))
     finally:
+        if senal:
+            senal.parar()
         guardar_cache()
 
     if len(resumen) > 1:
