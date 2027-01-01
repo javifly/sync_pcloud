@@ -91,7 +91,7 @@ try:
 except ImportError:
     ENC = None
 
-VERSION = "2.19"
+VERSION = "2.21"
 HOSTS = {"eu": "https://eapi.pcloud.com", "us": "https://api.pcloud.com"}
 # Duración máxima de un token de sesión según docs.pcloud.com (global parameters):
 AUTH_EXPIRE = 63072000           # 2 años
@@ -357,7 +357,59 @@ def guardar_en_ini(ruta, seccion, clave, valor):
 class PCloudError(Exception):
     def __init__(self, metodo, codigo, mensaje):
         super().__init__(f"{metodo} -> error {codigo}: {mensaje}")
-        self.codigo = codigo
+        self.codigo, self.mensaje = codigo, mensaje
+
+
+_SECRETOS = re.compile(r"(?i)\b(auth|access_token|token|password|passworddigest|digest|username|client_id|"
+                       r"client_secret|code)=[^&\s)'\"<>]+")
+
+
+def sin_secretos(txt):
+    """Los errores de conexión llevan la dirección completa de la llamada, con el
+    token de la sesión dentro: aquí se tapa, para que nunca llegue al log."""
+    return _SECRETOS.sub(r"\1=***", str(txt))
+
+
+class ErrorLectura(ValueError):
+    """Falló la lectura del fichero local (disco o NAS). No hereda de OSError para
+    que no se confunda con un corte de la conexión con pCloud."""
+
+
+class _FicheroLocal:
+    def __init__(self, f):
+        self.f = f
+
+    def read(self, n=-1):
+        try:
+            return self.f.read(n)
+        except OSError as e:
+            raise ErrorLectura(f"no se pudo leer del disco o de la red local: {e.strerror or e}") from e
+
+
+def motivo_error(e, con_detalle=True):
+    """Un error, en una frase corta para el informe: sin rutas ni datos de la sesión."""
+    if isinstance(e, ErrorLectura):
+        return str(e)
+    if isinstance(e, PCloudError):
+        return f"pCloud respondió: {e.mensaje} (error {e.codigo})"
+    if isinstance(e, requests.Timeout):
+        return "pCloud no respondió a tiempo"
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        return f"pCloud respondió con el error HTTP {e.response.status_code}"
+    if isinstance(e, requests.RequestException):      # antes que OSError, de la que hereda
+        return "se cortó la conexión con pCloud"
+    if isinstance(e, PermissionError):
+        return "Windows no deja leer el fichero (en uso o sin permiso)"
+    if isinstance(e, FileNotFoundError):
+        return "el fichero ya no estaba en el PC (se borró o se movió mientras tanto)"
+    if isinstance(e, OSError):
+        return f"no se pudo leer el fichero: {e.strerror or e.__class__.__name__}"
+    return f"{e.__class__.__name__}: {sin_secretos(e)}"[:300] if con_detalle else e.__class__.__name__
+
+
+class _FormatoLog(logging.Formatter):
+    def format(self, record):
+        return sin_secretos(super().format(record))
 
 
 class _LectorSHA1:
@@ -391,6 +443,13 @@ class _LectorSHA1:
             yield b
 
 
+# Entre intentos de una subida que se corta: reintentar a los pocos segundos solo
+# sirve para volver a fallar en el mismo corte.
+ESPERAS_SUBIDA = (60, 300, 900)
+SUBIDA_LARGA = 300      # si llevaba más de esto enviando, la conexión funcionaba
+ESPERA_ENVIO = 120      # segundos que puede quedarse parado el envío antes de darlo por cortado
+
+
 class PCloud:
     # 5000/5001 = error interno, 2041 = conexión rota  -> se reintenta
     REINTENTABLES = {5000, 5001, 2041}
@@ -400,6 +459,7 @@ class PCloud:
         self.auth = auth          # token de sesión (login con email/contraseña)
         self.oauth = oauth        # access_token OAuth2
         self._tls = threading.local()
+        self._con_calma = True    # False: ya se agotaron las esperas largas y nada ha vuelto a subir
 
     @property
     def s(self):
@@ -426,20 +486,34 @@ class PCloud:
             raise PCloudError(metodo, codigo, data.get("error", "?"))
         return data
 
-    def _reintentar(self, metodo, funcion, intentos):
-        for i in range(1, intentos + 1):
+    def _reintentar(self, metodo, funcion, intentos, con_calma=False):
+        """con_calma (subida de ficheros): espera 1, 5 y 15 minutos entre intentos. Si
+        aun así no hay manera, los demás ficheros ya no esperan tanto hasta que alguno
+        vuelva a subir: sin internet, 200 ficheros serían días esperando."""
+        i = 0
+        while True:
+            i += 1
+            t = time.time()
             try:
-                return funcion()
-            except PCloudError as e:
-                if e.codigo not in self.REINTENTABLES or i == intentos:
+                r = funcion()
+                if con_calma:
+                    self._con_calma = True
+                return r
+            except (PCloudError, requests.RequestException, ValueError) as e:
+                if isinstance(e, PCloudError) and e.codigo not in self.REINTENTABLES:
                     raise
-                err = e
-            except (requests.RequestException, ValueError) as e:
-                if i == intentos:
+                if con_calma and time.time() - t >= SUBIDA_LARGA:
+                    self._con_calma = True
+                # Un fallo al leer el disco o el NAS no es un corte de internet.
+                calma = con_calma and self._con_calma and not isinstance(e, ErrorLectura)
+                n = len(ESPERAS_SUBIDA) + 1 if calma else intentos
+                if i >= n:
+                    if calma:
+                        self._con_calma = False
                     raise
-                err = e
-            log.warning("    reintento %d/%d de %s (%s)", i, intentos - 1, metodo, err)
-            time.sleep(3 * i)
+                espera = ESPERAS_SUBIDA[i - 1] if calma else 3 * i
+                log.warning("    reintento %d/%d de %s en %s (%s)", i, n - 1, metodo, duracion(espera), e)
+            time.sleep(espera)
 
     def raw(self, metodo, timeout=60, **params):
         """Llamada sin interpretar el código de error (para el login)."""
@@ -455,7 +529,7 @@ class PCloud:
             intentos,
         )
 
-    def subir(self, folderid, nombre, ruta, mtime, intentos=3, progreso=None, cifrador=None):
+    def subir(self, folderid, nombre, ruta, mtime, intentos=3, progreso=None, cifrador=None, con_calma=False):
         """PUT con el fichero en crudo (streaming, sin cargarlo en memoria).
         Con 'cifrador', lo que se envía es el fichero encriptado (formato rclone).
         Devuelve (metadata, sha1_de_lo_enviado, bytes_enviados, nonce_hex o None)."""
@@ -467,13 +541,13 @@ class PCloud:
             with open(ruta, "rb") as f:
                 tam = os.fstat(f.fileno()).st_size
                 if cifrador is not None:
-                    lector = ENC.LectorEncriptado(cifrador, f, tam, progreso=progreso)
-                    r = self.s.put(url, params=params, data=lector, timeout=(30, 3600))
+                    lector = ENC.LectorEncriptado(cifrador, _FicheroLocal(f), tam, progreso=progreso)
+                    r = self.s.put(url, params=params, data=lector, timeout=(ESPERA_ENVIO, 3600))
                     return (self._check("uploadfile", r)["metadata"][0], lector.h.hexdigest(),
                             lector.n, lector.nonce.hex())
                 if tam > 0:
-                    lector = _LectorSHA1(f, tam, progreso)
-                    r = self.s.put(url, params=params, data=lector, timeout=(30, 3600))
+                    lector = _LectorSHA1(_FicheroLocal(f), tam, progreso)
+                    r = self.s.put(url, params=params, data=lector, timeout=(ESPERA_ENVIO, 3600))
                     sha, n = lector.h.hexdigest(), lector.n
                 else:
                     # pCloud no acepta un PUT de 0 bytes -> multipart POST
@@ -482,7 +556,22 @@ class PCloud:
                     sha, n = hashlib.sha1(b"").hexdigest(), 0
             return self._check("uploadfile", r)["metadata"][0], sha, n, None
 
-        return self._reintentar("uploadfile", _una_vez, intentos)
+        return self._reintentar("uploadfile", _una_vez, intentos, con_calma)
+
+    def sha1_subido(self, meta, esperado, timeout):
+        """SHA-1 de lo que se acaba de subir. Al SUSTITUIR un fichero, pCloud puede
+        contestar durante unos segundos con los datos de la versión anterior: antes
+        de dar la copia por mala (y borrarla), se vuelve a preguntar."""
+        for espera in (2, 4, 8, 15, None):
+            r = self.call("checksumfile", fileid=meta["fileid"], timeout=timeout)
+            sha, m = r["sha1"].lower(), r.get("metadata") or {}
+            if sha == esperado or espera is None:
+                return sha
+            if espera > 2 and "hash" in m and m["hash"] == meta.get("hash"):
+                return sha                # ya es la versión nueva y de verdad no coincide
+            log.info("    el SHA-1 que da pCloud aún no coincide (puede ser el de la versión anterior): "
+                     "se vuelve a preguntar en %d s", espera)
+            time.sleep(espera)
 
     def descargar(self, fileid, ruta, timeout=(30, 300)):
         """Baja un fichero de la nube entero a 'ruta'."""
@@ -942,9 +1031,11 @@ class Exclusiones:
         self.patrones = [p.strip().lower() for p in texto.replace("\n", ";").split(";") if p.strip()]
 
     def __call__(self, rel):
+        """¿Está excluido? También si lo está alguna de las carpetas que lo contienen:
+        lo que hay dentro de una carpeta excluida no se sube ni se borra de la nube."""
         rel_l = rel.lower()
-        nombre = rel_l.rsplit("/", 1)[-1]
-        return any(fnmatch.fnmatchcase(rel_l if "/" in p else nombre, p) for p in self.patrones)
+        return any(fnmatch.fnmatchcase(r if "/" in p else r.rsplit("/", 1)[-1], p)
+                   for r in [rel_l, *ancestros(rel_l)] for p in self.patrones)
 
 
 def sha1_fichero(ruta, bloque=4 * 1024 * 1024, progreso=None):
@@ -1094,7 +1185,7 @@ class _FormatoConsola(logging.Formatter):
         self._cabecera = 0.0
 
     def format(self, record):
-        txt = super().format(record)
+        txt = sin_secretos(super().format(record))
         t = record.created
         if (t - self._ultima >= self.CABECERA_PAUSA_SEG or
                 t - self._cabecera >= self.CABECERA_MAX_SEG):
@@ -1165,6 +1256,25 @@ def rotar_log(ruta, max_bytes, copias):
         return False
 
 
+def limpiar_secretos_log(ruta):
+    """Hasta la 2.19, un corte de conexión podía dejar el token de la sesión
+    escrito en el log: se tapa en los que ya hay (también en .1, .2...)."""
+    for r in [ruta] + [f"{ruta}.{i}" for i in range(1, 21)]:
+        try:
+            if not os.path.exists(r):
+                continue
+            with open(r, encoding="utf-8", errors="replace", newline="") as f:
+                if not any(_SECRETOS.search(ln) and sin_secretos(ln) != ln for ln in f):
+                    continue
+            with open(r, encoding="utf-8", errors="replace", newline="") as f, \
+                    open(r + ".tmp", "w", encoding="utf-8", newline="") as g:
+                for ln in f:
+                    g.write(sin_secretos(ln))
+            os.replace(r + ".tmp", r)
+        except OSError as e:
+            print(f"Aviso: no se pudo limpiar {os.path.basename(r)} ({e}).")
+
+
 class _FiltroLog(logging.Filter):
     def filter(self, record):
         return getattr(record, "al_log", True)
@@ -1186,6 +1296,13 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
     def motivo(texto):
         if ej:
             ej.motivo = texto
+
+    def problema(que, fichero, detalle, bytes_=None):
+        """Lo que salió mal con un fichero, para que el informe lo explique."""
+        if ej:
+            if isinstance(detalle, Exception):
+                detalle = motivo_error(detalle, con_detalle=not ej.oculto)
+            ej.problema(que, fichero, detalle, bytes_)
 
     if not os.path.isdir(local_raiz):
         log.error("La carpeta local NO existe o no está accesible: %s", local_raiz)
@@ -1229,6 +1346,8 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                      else {x for i in ilegibles if i for x in (i, i + ENC.SUFIJO)}) | ({""} & ilegibles)
         log.info("%s  (se sube ENCRIPTADO%s)", SANGRIA,
                  ", con los nombres también encriptados" if nombres else f", con los nombres visibles + {ENC.SUFIJO}")
+        for rel in largos:
+            problema("SUBIR", rel, "el nombre es demasiado largo para encriptarlo (máx. unos 143 caracteres): acórtalo")
         for rel in largos[:20]:
             log.error("%sNOMBRE DEMASIADO LARGO para encriptarlo (máx. unos 143 caracteres por nombre): "
                       "%s → no se sube", SANGRIA, rel)
@@ -1472,6 +1591,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                 return None
             except OSError as e:
                 log.error("%sLOCAL > no se puede leer %s (%s)", SANGRIA, ver(rel), e)
+                problema("COMPROBAR", ver(rel), e, l["size"])
                 return None
             c_loc[rel] = [l["size"], l["mtime_ns"], sl] + ([nonce] if enc else [])
             return sl
@@ -1486,6 +1606,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                     res = futuros[rel].result()
                 except Exception as e:  # noqa
                     log.error("%sNUBE  > falló el SHA-1 de %s: %s", SANGRIA, ver(rel), e)
+                    problema("COMPROBAR", ver(rel), e, r["size"])
                     return None
                 c_rem[str(r["id"])] = [r["hash"]] + (list(res) if enc else [res])
                 return res
@@ -1592,6 +1713,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         except Exception as e:  # noqa
             errores += 1
             log.error("%sERROR borrando %s: %s", SANGRIA, ver(b), e)
+            problema("BORRAR", ver(b) + ("/" if r["dir"] else ""), e, r.get("size"))
 
     ids = {"": raiz_id}
     for rel, v in rem.items():
@@ -1607,6 +1729,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         except Exception as e:  # noqa
             errores += 1
             log.error("%sERROR creando carpeta %s: %s", SANGRIA, ver(c), e)
+            problema("CARPETA", ver(c) + "/", e)
 
     # --- subidas, con un panel de progreso común ----------------------------
     N = len(subir)
@@ -1684,6 +1807,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
         if padre not in ids:
             log.error("%s ERROR: no existe la carpeta remota para %s", etiqueta, vr)
             registrar("ERROR", 1)
+            problema("SUBIR", vr, "no se pudo crear antes su carpeta en la nube", l["size"])
             return False
         max_int = opc["intentos_verificacion"]
         intento = 1
@@ -1711,7 +1835,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                 try:
                     meta, sha_env, enviados, nonce = api.subir(
                         ids[padre], nombre_f, l["full"], l["mtime"], progreso=progreso,
-                        cifrador=enc["cif"] if enc else None)
+                        cifrador=enc["cif"] if enc else None, con_calma=True)
                 except PermissionError:
                     # Windows no deja leerlo: otro programa lo tiene abierto
                     # (p. ej. la copia del NAS aún se está escribiendo).
@@ -1721,6 +1845,7 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                     return "en_uso"
                 except Exception as e:  # noqa
                     log.error("%s ERROR subiendo %s: %s", etiqueta, vr, e)
+                    problema("SUBIR", vr, e, l["size"])
                     registrar("ERROR", intento, time.time() - t)
                     return False
 
@@ -1731,14 +1856,15 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
                     if enviados >= 1024 ** 3:
                         log.info("%s NUBE > verificando SHA-1 de %s...", etiqueta, vr)
                     try:
-                        sha_nube = api.call("checksumfile", fileid=meta["fileid"],
-                                            timeout=timeout_checksum(enviados))["sha1"].lower()
+                        sha_nube = api.sha1_subido(meta, sha_env, timeout_checksum(enviados))
                     except Exception as e:  # noqa
                         log.error("%s ERROR verificando %s: %s", etiqueta, vr, e)
+                        problema("VERIFICAR", vr, e, l["size"])
                         registrar("ERROR", intento, time.time() - t)
                         return False
                     if sha_nube != sha_env:
-                        fallo = "el SHA-1 en la nube no coincide con lo enviado"
+                        fallo = (f"el SHA-1 en la nube no coincide con lo enviado (enviado {sha_env[:12]}…, "
+                                 f"nube {sha_nube[:12]}…, fileid {meta['fileid']})")
 
                 if fallo:
                     log.warning("%s VERIFICACIÓN FALLIDA %s: %s. Se borra y se repite.",
@@ -1777,6 +1903,9 @@ def sincronizar(api, nombre, local_raiz, remota_raiz, opc, excluido, cache, simu
             log.error("%s ERROR: %s no se pudo subir correctamente tras %d intentos",
                       etiqueta, vr, max_int)
             registrar("ERROR", max_int)
+            problema("SUBIR", vr, ("lo que guardó pCloud no coincide con lo enviado (SHA-1 distinto)"
+                                   if "SHA-1" in (fallo or "") else "pCloud no guardó el fichero entero (tamaño distinto)")
+                     + f" en {max_int} intento(s); la copia mala se borró de la nube", l["size"])
             return False
         finally:
             with panel["lock"]:
@@ -1889,9 +2018,10 @@ def test_bajada(api, est, ejecuciones, segundos, encriptados=None):
         if cif:
             try:
                 n = min(len(inicio), ENC.CABECERA + ENC.FIRMA + ENC.BLOQUE)
-                if inicio[:len(ENC.MAGIA)] != ENC.MAGIA or n <= ENC.CABECERA:
+                if inicio[:len(ENC.MAGIA)] != ENC.MAGIA or n < ENC.CABECERA:
                     raise ValueError("no empieza como un fichero encriptado")
-                cif.abrir_bloque(inicio[ENC.CABECERA:n], int.from_bytes(inicio[len(ENC.MAGIA):ENC.CABECERA], "little"))
+                if n > ENC.CABECERA:          # si no, es un fichero vacío: solo lleva la cabecera
+                    cif.abrir_bloque(inicio[ENC.CABECERA:n], int.from_bytes(inicio[len(ENC.MAGIA):ENC.CABECERA], "little"))
                 log.info("[BAJADA] Encriptado: el principio del fichero bajado se descifra bien con tu clave.")
             except Exception as e:  # noqa
                 log.warning("[BAJADA] OJO: el fichero bajado NO se pudo descifrar con la clave actual (%s).",
@@ -1900,7 +2030,7 @@ def test_bajada(api, est, ejecuciones, segundos, encriptados=None):
                    oculto=getattr(ej, "oculto", False))
     except Exception as e:  # noqa
         log.warning("[BAJADA] El test de bajada falló: %s (solo es un aviso; la copia está verificada por SHA-1)", e)
-        est.bajada(ej.id, ej.carpeta, nombre, bajado, (time.time() - t_ini) if t_ini else 0, "FALLO", str(e),
+        est.bajada(ej.id, ej.carpeta, nombre, bajado, (time.time() - t_ini) if t_ini else 0, "FALLO", motivo_error(e),
                    oculto=getattr(ej, "oculto", False))
 
 
@@ -2081,6 +2211,7 @@ def log_ultimos_dias(ruta, dias, sin_nombres=False):
                     m = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ", linea)
                     if m:
                         dentro = m.group(1) >= limite
+                    linea = sin_secretos(linea)
                     if sin_nombres:
                         linea = filtro.linea(linea)
                     if dentro and linea is not None:
@@ -2331,7 +2462,7 @@ def main():
             "recientes_min": max(0.0, float(o.get("ignorar_recientes_min", "60"))),
             "pasadas": max(1, int(o.get("pasadas_maximas", "3"))),
             "estadisticas": si(o.get("estadisticas", "si")),
-            "test_bajada": max(0, int(o.get("test_bajada_segundos", "120"))),
+            "test_bajada": max(0, int(o.get("test_bajada_segundos", "15"))),
             "estadisticas_nube": o.get("estadisticas_nube", "").strip(),
             "equipo": o.get("equipo", "").strip() or nombre_pc(),
         }
@@ -2367,7 +2498,7 @@ def main():
 
     def abrir_log():
         h2 = logging.FileHandler(fichero_log, encoding="utf-8")
-        h2.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        h2.setFormatter(_FormatoLog("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
         h2.addFilter(_FiltroLog())
         log.addHandler(h2)
 
@@ -2390,6 +2521,7 @@ def main():
     if fichero_log:
         # Solo quien tiene el bloqueo rota el log, y antes de abrirlo: así
         # nunca se renombra un fichero que otra ejecución tenga abierto.
+        limpiar_secretos_log(fichero_log)
         rotado = rotar_log(fichero_log, log_max, log_copias)
         abrir_log()
         if rotado:
@@ -2403,7 +2535,6 @@ def main():
 
 
 def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
-    excluido = Exclusiones(o.get("excluir", ""))
     trabajos = [(s.split(" ", 1)[1].strip() if " " in s else s, cfg[s])
                 for s in cfg.sections() if s.lower().startswith("sync")]
     if not trabajos:
@@ -2472,6 +2603,8 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
             local, remota = sec.get("local", "").strip(), sec.get("remota", "").strip()
             rc, acciones, pend, t_job = 0, 0, [], time.time()
             si_ = lambda v: str(v).strip().lower() in ("si", "sí", "yes", "true", "1")  # noqa
+            # Lo general de [opciones] más lo propio de esta carpeta.
+            excluido = Exclusiones(o.get("excluir", "") + ";" + sec.get("excluir", ""))
             encriptar = si_(sec.get("encriptado", "no"))
             nombres = si_(sec.get("encriptar_nombres", "no"))
             enc = None
@@ -2511,6 +2644,8 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                          ("  (ENCRIPTADO" + (", nombres encriptados)" if nombres else ", nombres visibles + .cry)"))
                          if enc else "")
                 log.info("=" * 74)
+                if ej:
+                    ej.pasada = pasada
                 try:
                     rc, acciones, pend = sincronizar(api, nombre, local, remota, opc, excluido,
                                                      cache, simular, ej, enc)
@@ -2520,7 +2655,7 @@ def _ejecutar(args, cfg, ruta_config, base, opc, simular, o):
                     if ej:
                         # El motivo se sube a la nube: sin rutas si los nombres van encriptados.
                         ej.motivo = (f"error inesperado ({e.__class__.__name__}); el detalle, en su log local"
-                                     if enc and nombres else f"error inesperado: {e}")
+                                     if enc and nombres else f"error inesperado: {sin_secretos(e)}")
                 if rc in (2, 3) or simular:
                     break
                 if acciones == 0:

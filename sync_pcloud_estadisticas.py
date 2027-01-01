@@ -40,7 +40,7 @@ import sqlite3
 import threading
 import time
 
-VERSION_ESQUEMA = 4         # 2: columna "oculto" (nombres que no se suben a la nube) · 3: motivo de los abortos · 4: avance
+VERSION_ESQUEMA = 5         # 2: columna "oculto" (nombres que no se suben a la nube) · 3: motivo de los abortos · 4: avance · 5: problema
 NOMBRE_OCULTO = "(nombre oculto)"
 PATRON_NUBE = re.compile(r"^(\d{8}-[0-9a-f]{6})_(.+)\.db\.gz$")
 DIAS_DETALLE = 365          # muestra, fichero, ejecucion y bajada
@@ -106,6 +106,19 @@ CREATE TABLE IF NOT EXISTS bajada (
     detalle      TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_bajada_ts ON bajada(ts);
+CREATE TABLE IF NOT EXISTS problema (             -- qué falló y por qué, fichero a fichero
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           INTEGER NOT NULL,
+    ejecucion_id INTEGER,
+    carpeta      TEXT,
+    pasada       INTEGER NOT NULL DEFAULT 1,
+    que          TEXT,        -- SUBIR, VERIFICAR, COMPROBAR, BORRAR, CARPETA
+    nombre       TEXT,
+    bytes        INTEGER,
+    detalle      TEXT,
+    oculto       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_problema_ts ON problema(ts);
 CREATE TABLE IF NOT EXISTS dia (
     fecha            TEXT NOT NULL,   -- AAAA-MM-DD, hora local
     carpeta          TEXT NOT NULL,
@@ -251,6 +264,15 @@ class Estadisticas:
             c.execute("DELETE FROM muestra WHERE ts < ?", (limite,))
             c.execute("DELETE FROM fichero WHERE ts < ?", (limite,))
             c.execute("DELETE FROM bajada WHERE ts < ?", (limite,))
+            c.execute("DELETE FROM problema WHERE ts < ?", (limite,))
+            # Hasta la 2.19, el error de una conexión cortada podía llevar el token de la sesión.
+            for tabla, col in (("bajada", "detalle"), ("ejecucion", "motivo"), ("estado", "motivo_ultima")):
+                for rid, txt in c.execute(f"SELECT rowid, {col} FROM {tabla} WHERE {col} LIKE '%auth=%' "
+                                          f"OR {col} LIKE '%access_token=%'").fetchall():
+                    nuevo = re.sub(r"(?i)\b(auth|access_token)=[^&\s)'\"]+", r"\1=***", txt)
+                    if nuevo != txt:
+                        self.hubo_cambios = True
+                        c.execute(f"UPDATE {tabla} SET {col}=? WHERE rowid=?", (nuevo, rid))
             c.execute("DELETE FROM ejecucion WHERE ts_inicio < ?", (limite,))
         self._tx(f)
 
@@ -324,6 +346,7 @@ class Estadisticas:
             with dst:
                 dst.execute("UPDATE fichero SET nombre=? WHERE oculto=1", (NOMBRE_OCULTO,))
                 dst.execute("UPDATE bajada SET nombre=? WHERE oculto=1", (NOMBRE_OCULTO,))
+                dst.execute("UPDATE problema SET nombre=? WHERE oculto=1", (NOMBRE_OCULTO,))
                 for k, v in (("version_programa", version), ("actualizado", int(time.time()))):
                     dst.execute("INSERT INTO meta (clave, valor) VALUES (?, ?) ON CONFLICT (clave) "
                                 "DO UPDATE SET valor=excluded.valor", (k, str(v)))
@@ -417,6 +440,8 @@ def _seccion(c, dias):
                       "WHERE ts >= ? ORDER BY ts", (limite,)),
         "bajadas": q("SELECT ts, ejecucion_id, carpeta, nombre, bytes, ROUND(segundos, 1), resultado, detalle "
                      "FROM bajada WHERE ts >= ? ORDER BY ts", (limite,)),
+        "problemas": q("SELECT ts, ejecucion_id, carpeta, pasada, que, nombre, bytes, detalle FROM problema "
+                       "WHERE ts >= ? ORDER BY ts", (limite,)),
         "avance": q("SELECT ejecucion_id, ts, ts_inicio, hecho, total, terminados, ficheros, quedan FROM avance"),
     }
     return d
@@ -454,6 +479,8 @@ class Ejecucion:
         self.errores = 0
         self.subidos_ok = []          # (bytes, fileid, nombre) -> candidatos al test de bajada
         self.oculto = False           # carpeta con nombres encriptados: sus nombres no se suben a la nube
+        self.pasada = 1
+        self.fallos = []              # (pasada, qué) de cada fichero que dio error
         self.motivo = None            # por qué abortó o falló (se muestra en el informe)
         self.mayor_nube = None        # (bytes, fileid, nombre) del fichero más grande en la nube
         self.cif = None               # cifrador, si la carpeta es encriptada
@@ -479,6 +506,33 @@ class Ejecucion:
                 self.subido_ficheros += 1
                 if fileid is not None:
                     self.subidos_ok.append((int(bytes_), fileid, nombre))
+
+    def problema(self, que, nombre, detalle, bytes_=None):
+        """Apunta qué fichero falló y por qué (el detalle nunca debe llevar rutas)."""
+        with self._lock:
+            self.fallos.append((self.pasada, que))
+        self.est.hubo_cambios = True
+        self.est._tx(lambda c: c.execute(
+            "INSERT INTO problema (ts, ejecucion_id, carpeta, pasada, que, nombre, bytes, detalle, oculto) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (int(time.time()), self.id, self.carpeta, self.pasada, que, nombre,
+             None if bytes_ is None else int(bytes_), str(detalle)[:500], 1 if self.oculto else 0)))
+
+    def _resumen_fallos(self):
+        """«2 ficheros no se pudieron subir, 1 no se pudo borrar», con lo de la última pasada."""
+        ultima = max((p for p, _ in self.fallos), default=0)
+        ques = [q for p, q in self.fallos if p == ultima]
+        partes = []
+        for que, uno, varios in (("SUBIR", "1 fichero no se pudo subir", "{} ficheros no se pudieron subir"),
+                                 ("VERIFICAR", "1 fichero no se pudo verificar", "{} ficheros no se pudieron verificar"),
+                                 ("COMPROBAR", "1 fichero no se pudo comparar", "{} ficheros no se pudieron comparar"),
+                                 ("BORRAR", "1 elemento no se pudo borrar de la nube",
+                                  "{} elementos no se pudieron borrar de la nube"),
+                                 ("CARPETA", "1 carpeta no se pudo crear", "{} carpetas no se pudieron crear")):
+            n = ques.count(que)
+            if n:
+                partes.append(uno if n == 1 else varios.format(n))
+        return ", ".join(partes) or None
 
     def borrado(self, nombre, bytes_, ficheros=1):
         ts = int(time.time())
@@ -507,6 +561,8 @@ class Ejecucion:
     def fin(self, resultado, errores=None, pendientes=0):
         ts = int(time.time())
         errores = self.errores if errores is None else errores
+        if resultado == "ERRORES" and not self.motivo:
+            self.motivo = self._resumen_fallos()
         hizo_algo = (self.subido_ficheros or self.borrado_ficheros or self.enviado_bytes
                      or errores or pendientes or resultado not in RESULTADOS_OK)
         if hizo_algo:
@@ -644,6 +700,9 @@ section > h2{font-size:16px;margin:0 0 10px;font-weight:650}
 .aviso.info{border-color:color-mix(in srgb,var(--acento) 45%,transparent);background:color-mix(in srgb,var(--acento) 9%,var(--panel))}
 .aviso .mini{display:block;height:5px;border-radius:3px;background:var(--borde);margin-top:5px;max-width:420px;overflow:hidden}
 .aviso .mini i{display:block;height:100%;background:var(--c-sub)}
+.aviso .err-item{display:block;margin-top:6px;padding-left:10px;border-left:3px solid color-mix(in srgb,var(--mal) 55%,transparent);overflow-wrap:anywhere}
+.aviso .err-pie{display:block;margin-top:6px}
+button.enlace{font:inherit;background:none;border:0;padding:0;color:var(--acento);text-decoration:underline;cursor:pointer}
 .aviso.amarillo{border-color:color-mix(in srgb,var(--aviso) 45%,transparent);background:color-mix(in srgb,var(--aviso) 12%,var(--panel))}
 .tarjetas{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 @media (max-width:1000px){.tarjetas{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -822,6 +881,7 @@ footer{color:var(--suave);font-size:12px;padding:18px 0 28px;line-height:1.6}
           <button type="button" data-t="subidos">Ficheros subidos</button>
           <button type="button" data-t="borrados">Borrados</button>
           <button type="button" data-t="ejecuciones">Ejecuciones</button>
+          <button type="button" data-t="errores">Errores</button>
           <button type="button" data-t="bajadas">Tests de bajada</button>
         </div>
         <div class="barra-tabla">
@@ -924,14 +984,14 @@ let vista = "general";                 // al abrir, siempre GENERAL; si no, la p
 const eqVista = () => vista === "general" ? null : EQUIPOS[Number(vista)];
 const VOL = {dia: "", mes: "", anio: ""};   // equipo de cada gráfica de volumen ("" = todos); no se recuerda
 const nomEq = eq => eq.nom + (eq.propio ? " (este equipo)" : "");
-let EQV = [], EJ = [], FI = [], MU = [], BA = [], DI = [], CU = [], ES = [], CARPETAS = [], MARCHA = new Map();
+let EQV = [], EJ = [], FI = [], MU = [], BA = [], PR = [], DI = [], CU = [], ES = [], CARPETAS = [], MARCHA = new Map();
 const SIN_SENAL = 12 * 3600;            // más de esto sin saber de un equipo: apagado, cortado o parado
 let EJ_POR_ID = new Map();
 const porEquipo = () => EQV.length > 1;
 function cargarVista() {
   EQV = !VARIOS ? [PROPIO] : vista === "general" ? EQUIPOS.slice() : [eqVista()];
   const pref = EQV.length > 1;
-  EJ = []; FI = []; MU = []; BA = []; DI = []; ES = [];
+  EJ = []; FI = []; MU = []; BA = []; PR = []; DI = []; ES = [];
   const cuenta = new Map();
   EQV.forEach(eq => {
     const d = eq.datos, k = eq.cod + ":", eqi = EQUIPOS.indexOf(eq), P = c => pref ? `${eq.nom} · ${c}` : c;
@@ -940,6 +1000,7 @@ function cargarVista() {
       env: r[8], seg: r[9], pico: r[10], par: r[11], pend: r[12], err: r[13], res: r[14] || (r[2] ? "–" : "EN_CURSO"), motivo: r[15] || ""})));
     d.ficheros.forEach(r => FI.push(Object.assign(b(r[2]), {ts: r[0], ej: k + r[1], nombre: r[3], accion: r[4], bytes: r[5], n: r[6], seg: r[7], pico: r[8], int: r[9], res: r[10]})));
     d.muestras.forEach(r => MU.push({ts: r[0], ej: k + r[1], bytes: r[2], seg: r[3], act: r[4], eqi}));
+    (d.problemas || []).forEach(r => PR.push(Object.assign(b(r[2]), {ts: r[0], ej: k + r[1], pasada: r[3], que: r[4], nombre: r[5], bytes: r[6], det: r[7]})));
     d.bajadas.forEach(r => BA.push(Object.assign(b(r[2]), {ts: r[0], ej: k + r[1], nombre: r[3], bytes: r[4], seg: r[5], res: r[6], det: r[7]})));
     d.dia.forEach(r => DI.push(Object.assign(b(r[1]), {fecha: r[0], sub: r[2], subN: r[3], bor: r[4], borN: r[5]})));
     d.estado.forEach(r => ES.push(Object.assign(b(r[0]), {remota: r[1], ts: r[2], res: r[3], tsOk: r[4], motivo: r[5] || ""})));
@@ -961,6 +1022,16 @@ function cargarVista() {
     MARCHA.set(eqi, {eqi, carpeta: e.carpeta, carpetaSola: e.carpetaSola, ts: e.ts, senal, viva: AHORA - senal <= SIN_SENAL,
       av: a ? {ts: a[1], ini: a[2], hecho: a[3], total: a[4], listos: a[5], n: a[6], quedan: a[7], pct: a[4] ? Math.min(100, 100 * a[3] / a[4]) : 0} : null});
   });
+  // Errores fichero a fichero. Las ejecuciones de antes de la 2.20 no guardaban el
+  // porqué: de esas se saca al menos qué ficheros fallaron y no se llegaron a subir.
+  const conPr = new Set(PR.map(p => p.ej)), okEj = new Set(FI.filter(f => f.res === "OK").map(f => f.ej + "|" + f.nombre)), vistos = new Set();
+  FI.forEach(f => {
+    const id = f.ej + "|" + f.nombre;
+    if (f.res !== "ERROR" || conPr.has(f.ej) || okEj.has(id) || vistos.has(id)) return;
+    vistos.add(id);
+    PR.push(Object.assign({}, f, {pasada: 0, que: "SUBIR", det: "sin detalle: es de una versión anterior a la 2.20 (míralo en el log)"}));
+  });
+  PR.sort((a, b) => a.ts - b.ts);
   const cs = new Set();
   [ES, DI, EJ].forEach(a => a.forEach(x => x.carpeta && cs.add(x.carpeta)));
   CARPETAS = [...cs].sort((a, b) => a.localeCompare(b, "es"));
@@ -1305,7 +1376,7 @@ function renderAvisos() {
     if (e.res && !["OK", "OK_PENDIENTES"].includes(e.res) && e.ts) {
       const eq = EQUIPOS[e.eqi], enl = enlacesLog(eq);
       av.push(["mal", `<b>${esc(e.carpeta)}</b>: la última ejecución (${fmtFechaHora(e.ts)}) terminó como «${esc((ETQ[e.res] || [e.res])[0])}»` +
-        (e.motivo ? `: ${esc(e.motivo)}.` : ".") + " " + (enl || `Mira sync_pcloud.log${porEquipo() ? " en " + esc(eq.nom) : ""}.`)]);
+        (e.motivo ? `: ${esc(e.motivo)}.` : ".") + " " + (enl || `Mira sync_pcloud.log${porEquipo() ? " en " + esc(eq.nom) : ""}.`) + detalleErrores(e)]);
     }
   });
   const ultB = BA.filter(b => deCarpeta(b.carpeta)).slice(-1)[0];
@@ -1318,6 +1389,18 @@ function renderAvisos() {
   const c = CU[CU.length - 1];
   if (c && c.total > 0 && c.usado / c.total >= 0.9) av.push([c.usado / c.total >= 0.97 ? "mal" : "amarillo", `La cuenta está al ${nf0.format(100 * c.usado / c.total)} % (${fmtBytes(c.usado)} de ${fmtBytes(c.total)}).`]);
   $("#avisos").innerHTML = av.map(a => `<div class="aviso ${a[0]}"><span>${{mal: "⛔", info: "⏳"}[a[0]] || "⚠️"}</span><span>${a[1]}</span></div>`).join("");
+}
+const QUE = {SUBIR: "No se pudo subir", VERIFICAR: "No se pudo verificar", COMPROBAR: "No se pudo comparar", BORRAR: "No se pudo borrar de la nube", CARPETA: "No se pudo crear la carpeta"};
+const MAX_EN_AVISO = 5;
+function detalleErrores(e) {
+  // Los errores de la última ejecución de esa carpeta, los de su última pasada (lo que falló antes y luego fue bien, no cuenta).
+  const ej = EJ.filter(x => x.carpeta === e.carpeta && x.res === e.res).slice(-1)[0];
+  if (!ej || Math.abs((ej.fin || 0) - e.ts) > 5) return "";
+  const todos = PR.filter(p => p.ej === ej.id), ult = Math.max(0, ...todos.map(p => p.pasada)), ps = todos.filter(p => p.pasada === ult);
+  if (!ps.length) return "";
+  return (ej.subN ? `<span class="err-pie">Sí se subieron bien ${nf0.format(ej.subN)} fichero(s), ${fmtBytes(ej.sub)}.</span>` : "") +
+    ps.slice(0, MAX_EN_AVISO).map(p => `<span class="err-item"><b>${esc(p.nombre)}</b>${p.bytes ? " (" + fmtBytes(p.bytes) + ")" : ""}<br>${esc(QUE[p.que] || p.que)}: ${esc(p.det)}.</span>`).join("") +
+    `<span class="err-pie">${ps.length > MAX_EN_AVISO ? `Y ${nf0.format(ps.length - MAX_EN_AVISO)} más. ` : ""}En la próxima ejecución se vuelve a intentar. <button type="button" class="enlace" data-errores="${esc(e.carpeta)}">Ver en la tabla de errores</button></span>`;
 }
 function renderTarjetas() {
   const t = [], hoy = isoDia(new Date()), mes = hoy.slice(0, 7), anio = hoy.slice(0, 4);
@@ -1540,6 +1623,13 @@ const COLS = {
     {k: "err", t: "Errores", n: 1},
     {k: "res", t: "Resultado", f: r => etiqueta(r.res), html: 1, x: "res"},
     {k: "motivo", t: "Motivo", c: "nombre"}],
+  errores: [
+    {k: "ts", t: "Fecha", f: r => fmtFechaHora(r.ts), x: "fecha"},
+    {k: "carpeta", t: "Carpeta"},
+    {k: "nombre", t: "Fichero", c: "nombre"},
+    {k: "bytes", t: "Tamaño", f: r => r.bytes ? fmtBytes(r.bytes) : "–", n: 1, x: "gb"},
+    {k: "queTxt", t: "Qué pasó", v: r => QUE[r.que] || r.que},
+    {k: "det", t: "Motivo", c: "nombre"}],
   bajadas: [
     {k: "ts", t: "Fecha", f: r => fmtFechaHora(r.ts), x: "fecha"},
     {k: "carpeta", t: "Carpeta"},
@@ -1556,6 +1646,7 @@ function filasTabla(tab) {
   if (tab === "subidos") filas = FI.filter(f => f.accion === "SUBIDA");
   else if (tab === "borrados") filas = FI.filter(f => f.accion === "BORRADO");
   else if (tab === "ejecuciones") filas = EJ.slice();
+  else if (tab === "errores") filas = PR.slice();
   else filas = BA.slice();
   filas = filas.filter(f => deCarpeta(f.carpeta) && enRango(f.ts, r)).map(f => {
     const o = Object.assign({}, f);
@@ -1687,6 +1778,8 @@ function exportarExcel() {
     T("subidos"), f => [serialExcel(f.ts), cp(f), f.nombre, gb(f.bytes), +(f.seg / 60).toFixed(2), vv(f.vel), vv(f.pico), f.int, resTxt(f.res)], [17, 14, 60]);
   hojaEq("Borrados", [["Fecha", "fh"], ["Carpeta", "t"], ["Borrado de la nube", "t"], ["Tamaño (GB)", "n"], ["Ficheros", "i"]],
     T("borrados"), f => [serialExcel(f.ts), cp(f), f.nombre, gb(f.bytes), f.n], [17, 14, 60]);
+  hojaEq("Errores", [["Fecha", "fh"], ["Carpeta", "t"], ["Fichero", "t"], ["Tamaño (GB)", "n"], ["Qué pasó", "t"], ["Motivo", "t"]],
+    T("errores"), p => [serialExcel(p.ts), cp(p), p.nombre, p.bytes ? gb(p.bytes) : null, p.queTxt, p.det], [17, 14, 60]);
   hojaEq("Bajadas", [["Fecha", "fh"], ["Carpeta", "t"], ["Fichero", "t"], ["Bajado (GB)", "n"], ["Duración (s)", "n"], [`Velocidad (${U})`, "n"], ["Resultado", "t"], ["Detalle", "t"]],
     T("bajadas"), b => [serialExcel(b.ts), cp(b), b.nombre, gb(b.bytes), +(+b.seg).toFixed(1), vv(b.vel), resTxt(b.res), b.det], [17, 14, 60]);
 
@@ -1765,6 +1858,12 @@ function iniciar() {
     });
     document.querySelectorAll(".sel-eq").forEach(sel => sel.addEventListener("change", () => { VOL[sel.dataset.g] = sel.value; renderGraficas(); }));
   }
+  $("#avisos").addEventListener("click", ev => {
+    const b = ev.target.closest("[data-errores]"); if (!b) return;
+    estado.tab = "errores"; estado.limite = 25; estado.buscar = ""; $("#buscar").value = "";
+    guardarVista(); renderTabla();
+    $("#pestanas").scrollIntoView({behavior: "smooth", block: "start"});
+  });
   const selP = $("#f-periodo");
   if (![...selP.options].some(o => o.value === estado.periodo)) estado.periodo = "30";
   selP.value = estado.periodo;

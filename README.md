@@ -7,7 +7,7 @@ Copia **espejo** de una o varias carpetas de un PC con Windows a **pCloud**, con
 - **borra de la nube** lo que ya no existe en local (ficheros y carpetas);
 - crea en la nube las carpetas locales, también las vacías.
 
-Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y tamaño y, opcionalmente, la huella **SHA-1** del fichero local con la que calcula el propio servidor de pCloud. Cada fichero que sube se verifica por SHA-1 en la nube y, si no coincide, se borra y se vuelve a subir.
+Para saber si dos ficheros son iguales **no descarga nada**: compara nombre y tamaño y, opcionalmente, la huella **SHA-1** del fichero local con la que calcula el propio servidor de pCloud. Cada fichero que sube se verifica por SHA-1 en la nube y, si no coincide (tras preguntarlo varias veces, porque al sustituir un fichero pCloud puede tardar unos segundos en dar el nuevo), se borra y se vuelve a subir.
 
 > ⚠️ Es un **espejo con borrado**: si borras algo en local, se borrará en pCloud. Prueba primero con `--simular` y con una carpeta de prueba.
 
@@ -203,12 +203,12 @@ Con `estadisticas = si` (por defecto), cada ejecución guarda en `estadisticas.d
 
 Las ejecuciones que no hacen nada (nube = local) no se guardan, para no llenarlo de filas vacías. Si una ejecución se corta, en la siguiente aparece como `CORTADA` con lo que llegó a subir. Las ejecuciones con `--simular` no se guardan.
 
-**Test de bajada.** Al terminar, si se ha subido algo, descarga durante `test_bajada_segundos` (120 por defecto) el fichero más grande de esa ejecución: lo lee y lo descarta, no ocupa disco. Si lo subido no llega a 100 MB, usa el fichero más grande que ya haya en la nube en las carpetas de esa ejecución, para que la medida sea fiable. Mide la velocidad de bajada y comprueba que pCloud sirve el fichero. Si baja en menos de 1 segundo, se anota como «fichero demasiado pequeño para medir» y no cuenta en las gráficas. Si falla, solo avisa (no cambia el código de salida). `0` lo desactiva.
+**Test de bajada.** Al terminar, si se ha subido algo, descarga durante `test_bajada_segundos` (15 por defecto) el fichero más grande de esa ejecución: lo lee y lo descarta, no ocupa disco. Si lo subido no llega a 100 MB, usa el fichero más grande que ya haya en la nube en las carpetas de esa ejecución, para que la medida sea fiable. Mide la velocidad de bajada y comprueba que pCloud sirve el fichero. Si baja en menos de 1 segundo, se anota como «fichero demasiado pequeño para medir» y no cuenta en las gráficas. Si falla, solo avisa (no cambia el código de salida). `0` lo desactiva. Ojo: usa toda tu velocidad de bajada; un test largo (más de 30 segundos) puede cortar la subida de otro equipo que esté en la misma conexión.
 
 ```
 [CUENTA] Espacio usado en pCloud: 1.4 TB de 2.0 TB (69.0 %)
-[BAJADA] Test de bajada (2 min) del fichero recién subido: Copia 2026-11-21 (Completo).7z (38.2 GB)
-[BAJADA] OK: 11.2 GB en 2 min → 96.0 MB/s (805 Mbps). pCloud sirve el fichero.
+[BAJADA] Test de bajada (15 s) del fichero recién subido: Copia 2026-11-21 (Completo).7z (38.2 GB)
+[BAJADA] OK: 1.4 GB en 15 s → 96.0 MB/s (805 Mbps). pCloud sirve el fichero.
 [ESTADÍSTICAS] Actualizado C:\sync_pcloud\estadisticas.html
 ```
 
@@ -219,7 +219,8 @@ Las ejecuciones que no hacen nada (nube = local) no se guardan, para no llenarlo
 - **Gráficas**: volumen diario (30 días), mensual (con el acumulado) y anual; espacio de la cuenta; velocidad por ejecución (subida media, pico y bajada); minuto a minuto de una ejecución; velocidad media por hora del día y por día de la semana.
 - **Filtros**: carpeta, periodo (7, 30, 90, 365 días, todo o entre dos fechas), Mbps o MB/s y qué series de velocidad mostrar. Se recuerdan al volver a abrir, salvo la unidad: siempre abre en Mbps.
 - **Ver log local**: enlace a `sync_pcloud.log` de este equipo.
-- **Tablas** de ficheros subidos, borrados, ejecuciones y tests de bajada, con búsqueda y orden por columnas.
+- **Errores explicados**: si una ejecución termina «Con errores», el aviso dice qué fichero falló y por qué, y cuántos sí se subieron. Todos quedan en la pestaña **Errores** y en el Excel.
+- **Tablas** de ficheros subidos, borrados, ejecuciones, errores y tests de bajada, con búsqueda y orden por columnas.
 - **Exportar a Excel**: descarga un `.xlsx` con **lo que estás viendo** (con los filtros aplicados), una hoja por tabla.
 - Tema claro u oscuro según el de Windows. Las unidades se ajustan solas (MB, GB, TB, PB).
 
@@ -304,6 +305,7 @@ Con eso puedes incluso montar la carpeta encriptada como una unidad (`rclone mou
 
 - **Una ejecución a la vez**: mientras corre, renueva cada 5 min un bloqueo de 10 min en `config.lock`. Tras un corte de luz o un cierre brusco no arranca otra hasta que vencen esos 10 minutos; nunca queda bloqueado para siempre.
 - **Carpeta local inexistente** (por ejemplo, un disco desconectado): aborta, para no vaciar la nube.
+- **`excluir`**: ficheros o carpetas que se ignoran: ni se suben ni se borran de la nube (si es una carpeta, tampoco lo que tenga dentro). En `[opciones]` vale para todas las carpetas; dentro de una `[sync ...]`, solo para esa, y se suma a lo general. Ejemplo para GoodSync: `excluir = _gsdata_`.
 - **`max_borrados`**: si una pasada fuese a borrar más ficheros que ese número, aborta sin tocar nada. Se aplica a cada carpeta por separado.
 - **Carpetas de la nube solapadas o repetidas** entre secciones `[sync ...]`: no hace nada y lo explica.
 - Si una subcarpeta local no se puede leer, **no se borra** su copia en la nube.
@@ -331,7 +333,8 @@ Con eso puedes incluso montar la carpeta encriptada como una unidad (`rclone mou
 
 ## Limitaciones
 
-- **Una subida cortada empieza desde cero** en la siguiente ejecución: la API pública de pCloud no documenta subidas reanudables. No se corrompe nada; el fichero incompleto se detecta por tamaño o SHA-1 y se repite.
+- **Si se corta una subida**, se reintenta al cabo de 1, 5 y 15 minutos. Si internet sigue sin funcionar, el resto de ficheros no espera tanto y se deja para la siguiente ejecución.
+- **Una subida cortada empieza desde cero** en cada intento: la API pública de pCloud no documenta subidas reanudables. No se corrompe nada; el fichero incompleto se detecta por tamaño o SHA-1 y se repite.
 - **El login con contraseña no admite 2FA** (pCloud responde siempre *Please provide 'code'*). Con 2FA usa OAuth o el token del navegador.
 - Solo **Windows**. En otros sistemas el programa funciona, pero guarda la sesión **sin cifrar**.
 - Sincronización **en un solo sentido** (local → nube). Para comparar no descarga nada; lo único que baja es el test de bajada (se descarta al leerlo, y se desactiva con `test_bajada_segundos = 0`) y, en carpetas encriptadas con `comparar = sha1`, los 32 primeros bytes de los ficheros que no estén en la caché.
